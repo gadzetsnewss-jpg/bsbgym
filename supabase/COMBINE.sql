@@ -6650,20 +6650,28 @@ grant execute on function public.void_invoice(uuid, text) to authenticated;
 --    - Server-authoritative check-in and check-out timestamps (statement_timestamp()).
 --    - New check_out_member_attendance RPC for front-desk and manager check-out.
 -- 2. Member Pass Token (Cryptographic Opaque Token):
---    - Dedicated public.member_pass_tokens table with scoped RLS.
+--    - Dedicated public.member_pass_tokens table with least-privilege RLS (direct SELECT restricted to linked member).
 --    - get_or_create_member_pass_token & rotate_member_pass_token RPCs generating unguessable 192-bit tokens.
+--    - Serialized token creation/rotation per member (row lock on gym_members FOR UPDATE) to prevent race conditions.
 --    - lookup_member_for_attendance RPC: strictly permission-gated (attendance.create/manage), denies members.
+--    - Branch isolation: prevents branch-scoped staff from retrieving other branches' member data.
 --    - Single-use and replay prevention: pass tokens are marked used upon check-in and expire after 24 hours.
 -- 3. Complete Staff Attendance System:
 --    - Dedicated public.staff_attendance_records table.
---    - Scoped RLS: staff/trainers can view only their own attendance; managers/owners require attendance.view and branch access.
+--    - Scoped RLS: staff/trainers can view only their own attendance; managers with attendance.view OR attendance.manage can view authorized branch records.
 --    - Self-service staff_clock_in and staff_clock_out RPCs with authoritative statement_timestamp().
 --    - Concurrency safety: enforces partial unique index preventing duplicate open shifts per staff member.
 --    - Authorized correct_staff_attendance RPC requiring mandatory reason, audit metadata and attendance.manage.
 --    - admin_record_staff_attendance RPC for manual entry by authorized personnel with attendance.manage.
 -- 4. Attendance Analytics & Aggregates:
 --    - get_daily_attendance_summary: strictly requires attendance.view or attendance.manage, validates branch access, and denies members.
---    - get_member_attendance_stats: members can only read their own linked stats; staff require attendance.view/manage and branch access.
+--      When p_branch_id is NULL, allows org-wide KPIs only if caller has access to all branches.
+--    - get_member_attendance_stats:
+--      * Members can only read their own linked stats.
+--      * Trainers must satisfy can_view_member_data (active trainer_assignments); branch access alone does not grant access.
+--      * Staff/managers require attendance.view/manage and branch access.
+--      * Accurate attendance percentage: respects organization timezone, actual membership start/end dates,
+--        excludes future dates and pre-membership days, and deducts membership freeze dates from eligible days.
 --    - Explicit, per-function REVOKE and GRANT statements (no blanket schema revokes).
 -- =============================================================================
 
@@ -6738,9 +6746,12 @@ create policy "staff attendance select policy"
   using (
     public.is_org_member(organization_id)
     and (
-      -- Privileged roles with attendance.view permission can view authorized branches
+      -- Privileged roles with attendance.view OR attendance.manage permission can view authorized branches
       (
-        public.user_has_permission(organization_id, 'attendance.view')
+        (
+          public.user_has_permission(organization_id, 'attendance.view')
+          or public.user_has_permission(organization_id, 'attendance.manage')
+        )
         and public.user_has_branch_access(organization_id, branch_id)
       )
       -- Staff & Trainers can always view their own attendance records
@@ -6773,19 +6784,15 @@ create index if not exists member_pass_tokens_member_idx
 
 alter table public.member_pass_tokens enable row level security;
 
+-- Least privilege: Direct table SELECT is restricted to the linked member only.
+-- Reception/staff must use the SECURITY DEFINER lookup RPC, preventing direct table scraping.
 drop policy if exists "members view own pass tokens" on public.member_pass_tokens;
 create policy "members view own pass tokens"
   on public.member_pass_tokens for select
   to authenticated
   using (
     public.is_org_member(organization_id)
-    and (
-      member_id = public.linked_gym_member_id(organization_id)
-      or (
-        public.user_has_permission(organization_id, 'attendance.create')
-        or public.user_has_permission(organization_id, 'attendance.manage')
-      )
-    )
+    and member_id = public.linked_gym_member_id(organization_id)
   );
 
 -- ---------------------------------------------------------------------------
@@ -6822,9 +6829,12 @@ begin
     raise exception 'access denied: only linked gym members can generate a pass token';
   end if;
 
+  -- 1. CONCURRENCY SERIALIZATION: Lock gym_members row FOR UPDATE
+  -- Ensures concurrent requests for the same member serialize and cannot create multiple active tokens
   select status into v_member_status
   from public.gym_members
-  where id = v_member_id and organization_id = p_org_id;
+  where id = v_member_id and organization_id = p_org_id
+  for update;
 
   if v_member_status is null then
     raise exception 'member record not found';
@@ -6836,7 +6846,7 @@ begin
     raise exception 'member account is not active';
   end if;
 
-  -- Check if an unexpired, unrevoked, unused token exists with at least 15 minutes validity remaining
+  -- 2. Check if an unexpired, unrevoked, unused token exists with at least 15 minutes validity remaining
   select token, expires_at into v_rec
   from public.member_pass_tokens
   where organization_id = p_org_id
@@ -6854,7 +6864,7 @@ begin
     );
   end if;
 
-  -- Revoke any previous active tokens for this member
+  -- 3. Revoke any previous active tokens for this member
   update public.member_pass_tokens
   set revoked_at = statement_timestamp()
   where organization_id = p_org_id
@@ -6862,7 +6872,7 @@ begin
     and revoked_at is null
     and used_at is null;
 
-  -- Generate unguessable opaque cryptographic token (192-bit entropy)
+  -- 4. Generate unguessable opaque cryptographic token (192-bit entropy)
   v_token := 'mpt_' || encode(gen_random_bytes(24), 'hex');
   v_expires_at := statement_timestamp() + interval '24 hours';
 
@@ -6915,15 +6925,17 @@ begin
     raise exception 'access denied: only linked gym members can rotate a pass token';
   end if;
 
+  -- 1. CONCURRENCY SERIALIZATION: Lock gym_members row FOR UPDATE
   select status into v_member_status
   from public.gym_members
-  where id = v_member_id and organization_id = p_org_id;
+  where id = v_member_id and organization_id = p_org_id
+  for update;
 
   if v_member_status <> 'active' then
     raise exception 'member account is not active';
   end if;
 
-  -- Revoke all active tokens
+  -- 2. Revoke all currently active tokens
   update public.member_pass_tokens
   set revoked_at = statement_timestamp()
   where organization_id = p_org_id
@@ -6977,6 +6989,8 @@ declare
   v_denial_reason text := null;
   v_is_frozen boolean := false;
   v_freeze_end date := null;
+  v_has_all_branches boolean := false;
+  v_org_tz text := 'Asia/Kolkata';
 begin
   if auth.uid() is null then
     raise exception 'not authenticated';
@@ -6998,11 +7012,36 @@ begin
     raise exception 'insufficient attendance privileges';
   end if;
 
+  -- Branch Access Validation on caller
   if p_branch_id is not null then
     perform public.require_branch_in_org(p_org_id, p_branch_id);
     if not public.user_has_branch_access(p_org_id, p_branch_id) then
       raise exception 'insufficient branch privileges';
     end if;
+  else
+    -- Check if caller has access to all branches
+    select exists (
+      select 1
+      from public.organization_members m
+      where m.organization_id = p_org_id
+        and m.user_id = auth.uid()
+        and m.status = 'active'
+        and (
+          m.access_all_branches
+          or not exists (
+            select 1
+            from public.branches b
+            where b.organization_id = p_org_id
+              and b.status = 'active'
+              and not exists (
+                select 1
+                from public.member_branches mb
+                where mb.member_id = m.id
+                  and mb.branch_id = b.id
+              )
+          )
+        )
+    ) into v_has_all_branches;
   end if;
 
   v_clean_q := trim(p_query);
@@ -7037,6 +7076,10 @@ begin
     from public.gym_members
     where organization_id = p_org_id
       and (
+        p_branch_id is not null and branch_id = p_branch_id
+        or p_branch_id is null and (v_has_all_branches or public.user_has_branch_access(p_org_id, branch_id))
+      )
+      and (
         code ilike v_clean_q
         or phone ilike v_clean_q
         or full_name ilike ('%' || v_clean_q || '%')
@@ -7062,7 +7105,24 @@ begin
     return null;
   end if;
 
-  v_today := (timezone('utc', statement_timestamp()))::date;
+  -- BRANCH ISOLATION: Caller MUST have access to the member's branch
+  if not public.user_has_branch_access(p_org_id, v_member.branch_id) then
+    raise exception 'insufficient branch privileges: member belongs to another branch';
+  end if;
+
+  -- If a specific branch was requested, member must belong to it
+  if p_branch_id is not null and v_member.branch_id <> p_branch_id then
+    raise exception 'member does not belong to the requested branch';
+  end if;
+
+  -- Resolve organization timezone safely without inventing non-existent columns
+  select coalesce(
+    (select setting_value ->> 'timezone' from public.organization_settings where organization_id = p_org_id and setting_key = 'general'),
+    (select timezone from public.organizations where id = p_org_id),
+    'Asia/Kolkata'
+  ) into v_org_tz;
+
+  v_today := (timezone(v_org_tz, statement_timestamp()))::date;
 
   -- Check open check-in
   select r.id, r.check_in_at, r.method, b.name as branch_name into v_active_record
@@ -7199,6 +7259,7 @@ declare
   v_check_date date;
   v_member public.gym_members%rowtype;
   v_membership_status text;
+  v_org_tz text := 'Asia/Kolkata';
 begin
   if auth.uid() is null then
     raise exception 'not authenticated';
@@ -7222,6 +7283,11 @@ begin
     raise exception 'member not found';
   end if;
 
+  -- Branch Isolation: member must belong to the check-in branch
+  if v_member.branch_id <> p_branch_id then
+    raise exception 'member does not belong to this branch';
+  end if;
+
   -- 2. Member status check
   if v_member.status = 'suspended' then
     raise exception 'member account is suspended';
@@ -7236,9 +7302,16 @@ begin
     raise exception 'method is invalid';
   end if;
 
+  -- Resolve organization timezone safely
+  select coalesce(
+    (select setting_value ->> 'timezone' from public.organization_settings where organization_id = p_org_id and setting_key = 'general'),
+    (select timezone from public.organizations where id = p_org_id),
+    'Asia/Kolkata'
+  ) into v_org_tz;
+
   -- Enforce server-side authoritative timestamp (rejecting client timestamp tampering)
   v_check_in := statement_timestamp();
-  v_check_date := (timezone('utc', v_check_in))::date;
+  v_check_date := (timezone(v_org_tz, v_check_in))::date;
 
   -- 3. Check for open check-in
   if exists (
@@ -7796,6 +7869,7 @@ declare
   v_staff_today integer := 0;
   v_staff_open integer := 0;
   v_staff_hours numeric(8, 2) := 0;
+  v_org_tz text := 'Asia/Kolkata';
 begin
   if auth.uid() is null then
     raise exception 'not authenticated';
@@ -7818,17 +7892,51 @@ begin
     raise exception 'insufficient attendance privileges';
   end if;
 
-  -- Validate requested branch access
+  -- Branch Isolation & Access Validation:
   if p_branch_id is not null then
     perform public.require_branch_in_org(p_org_id, p_branch_id);
     if not public.user_has_branch_access(p_org_id, p_branch_id) then
       raise exception 'insufficient branch privileges';
     end if;
+  else
+    -- When p_branch_id is NULL, allow organization-wide KPIs only if caller has
+    -- explicit organization-wide authority or access to every relevant active branch
+    if not exists (
+      select 1
+      from public.organization_members m
+      where m.organization_id = p_org_id
+        and m.user_id = auth.uid()
+        and m.status = 'active'
+        and (
+          m.access_all_branches
+          or not exists (
+            select 1
+            from public.branches b
+            where b.organization_id = p_org_id
+              and b.status = 'active'
+              and not exists (
+                select 1
+                from public.member_branches mb
+                where mb.member_id = m.id
+                  and mb.branch_id = b.id
+              )
+          )
+        )
+    ) then
+      raise exception 'insufficient privileges: organization-wide attendance summary requires access to all branches';
+    end if;
   end if;
 
-  v_date := coalesce(p_date, (timezone('utc', statement_timestamp()))::date);
-  v_start := v_date::timestamptz;
-  v_end := (v_date + 1)::timestamptz;
+  -- Resolve organization timezone safely without inventing non-existent columns
+  select coalesce(
+    (select setting_value ->> 'timezone' from public.organization_settings where organization_id = p_org_id and setting_key = 'general'),
+    (select timezone from public.organizations where id = p_org_id),
+    'Asia/Kolkata'
+  ) into v_org_tz;
+
+  v_date := coalesce(p_date, (timezone(v_org_tz, statement_timestamp()))::date);
+  v_start := timezone(v_org_tz, v_date::timestamp);
+  v_end := timezone(v_org_tz, (v_date + 1)::timestamp);
 
   -- 1. Member check-ins count today
   select count(distinct member_id) into v_members_today
@@ -7876,7 +7984,7 @@ revoke all on function public.get_daily_attendance_summary(uuid, uuid, date) fro
 grant execute on function public.get_daily_attendance_summary(uuid, uuid, date) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 14. RPC: get_member_attendance_stats (Member Portal Streak & Rates with Row Isolation)
+-- 14. RPC: get_member_attendance_stats (Member Portal Streak & Rates with Row Isolation & Accurate Percentage)
 -- ---------------------------------------------------------------------------
 
 create or replace function public.get_member_attendance_stats(
@@ -7893,8 +8001,9 @@ declare
   v_target_member_id uuid;
   v_member_branch_id uuid;
   v_role text;
-  v_month_start timestamptz;
-  v_month_end timestamptz;
+  v_month_start date;
+  v_month_end date;
+  v_effective_month_end date;
   v_total_visits integer := 0;
   v_month_visits integer := 0;
   v_month_days_present integer := 0;
@@ -7906,7 +8015,12 @@ declare
   v_attendance_pct numeric(5, 1) := 0;
   v_active_membership_start date;
   v_active_membership_end date;
+  v_membership_id uuid;
+  v_eligible_start date;
+  v_eligible_end date;
+  v_eligible_days integer := 0;
   v_days_in_month integer;
+  v_org_tz text := 'Asia/Kolkata';
 begin
   if auth.uid() is null then
     raise exception 'not authenticated';
@@ -7925,8 +8039,32 @@ begin
     if p_member_id is not null and p_member_id <> v_target_member_id then
       raise exception 'access denied: members can only view their own attendance stats';
     end if;
+  elsif v_role = 'trainer' then
+    v_target_member_id := p_member_id;
+    if v_target_member_id is null then
+      raise exception 'member_id is required';
+    end if;
+
+    -- TRAINER PRIVACY: Trainer access must verify can_view_member_data (active trainer_assignments)
+    -- Branch permission alone must not grant Trainers access to every member in that branch!
+    if not public.can_view_member_data(p_org_id, v_target_member_id) then
+      raise exception 'access denied: trainer can only view assigned active members';
+    end if;
+
+    select branch_id into v_member_branch_id
+    from public.gym_members
+    where id = v_target_member_id
+      and organization_id = p_org_id;
+
+    if v_member_branch_id is null then
+      raise exception 'member not found in organization';
+    end if;
+
+    if not public.user_has_branch_access(p_org_id, v_member_branch_id) then
+      raise exception 'insufficient branch privileges for member branch';
+    end if;
   else
-    -- Staff / Managers must have attendance.view or attendance.manage permission
+    -- Owner / Admin / Authorized Manager must have attendance.view or attendance.manage permission
     if not (
       public.user_has_permission(p_org_id, 'attendance.view')
       or public.user_has_permission(p_org_id, 'attendance.manage')
@@ -7954,10 +8092,20 @@ begin
     end if;
   end if;
 
-  v_today := (timezone('utc', statement_timestamp()))::date;
-  v_month_start := date_trunc('month', v_today)::timestamptz;
-  v_month_end := (date_trunc('month', v_today) + interval '1 month')::timestamptz;
-  v_days_in_month := extract(day from (date_trunc('month', v_today) + interval '1 month - 1 day'));
+  -- Resolve organization timezone safely without inventing non-existent columns
+  select coalesce(
+    (select setting_value ->> 'timezone' from public.organization_settings where organization_id = p_org_id and setting_key = 'general'),
+    (select timezone from public.organizations where id = p_org_id),
+    'Asia/Kolkata'
+  ) into v_org_tz;
+
+  v_today := (timezone(v_org_tz, statement_timestamp()))::date;
+  v_month_start := (date_trunc('month', v_today))::date;
+  v_month_end := (date_trunc('month', v_today) + interval '1 month - 1 day')::date;
+  v_days_in_month := extract(day from v_month_end)::integer;
+
+  -- Exclude future dates from elapsed days in current month
+  v_effective_month_end := least(v_month_end, v_today);
 
   -- Total visits all-time
   select count(*) into v_total_visits
@@ -7965,27 +8113,26 @@ begin
   where organization_id = p_org_id
     and member_id = v_target_member_id;
 
-  -- Month visits
-  select count(*), count(distinct (timezone('utc', check_in_at))::date)
+  -- Month visits (count of visits and distinct days visited in the selected month up to today)
+  select count(*), count(distinct (timezone(v_org_tz, check_in_at))::date)
   into v_month_visits, v_month_days_present
   from public.attendance_records
   where organization_id = p_org_id
     and member_id = v_target_member_id
-    and check_in_at >= v_month_start
-    and check_in_at < v_month_end;
+    and (timezone(v_org_tz, check_in_at))::date >= v_month_start
+    and (timezone(v_org_tz, check_in_at))::date <= v_effective_month_end;
 
   -- Current streak calculation
   select array_agg(d order by d desc) into v_distinct_dates
   from (
-    select distinct (timezone('utc', check_in_at))::date as d
+    select distinct (timezone(v_org_tz, check_in_at))::date as d
     from public.attendance_records
     where organization_id = p_org_id
       and member_id = v_target_member_id
-      and (timezone('utc', check_in_at))::date <= v_today
+      and (timezone(v_org_tz, check_in_at))::date <= v_today
   ) sub;
 
   if v_distinct_dates is not null and array_length(v_distinct_dates, 1) > 0 then
-    -- Streak continues if visited today or yesterday
     if v_distinct_dates[1] = v_today or v_distinct_dates[1] = (v_today - 1) then
       v_current_streak := 1;
       v_prev_date := v_distinct_dates[1];
@@ -8002,18 +8149,42 @@ begin
     end if;
   end if;
 
-  -- Active membership duration for monthly attendance percentage
-  select m.start_date, m.end_date
-  into v_active_membership_start, v_active_membership_end
+  -- Active membership duration for monthly attendance percentage:
+  -- Respect actual membership start/end dates, exclude future and pre-membership days,
+  -- and exclude freeze dates consistently.
+  select m.id, m.start_date, m.end_date
+  into v_membership_id, v_active_membership_start, v_active_membership_end
   from public.memberships m
   where m.member_id = v_target_member_id
     and m.organization_id = p_org_id
-    and m.status = 'active'
-  order by m.end_date desc
+    and m.status in ('active', 'expired', 'completed')
+    and m.start_date <= v_effective_month_end
+    and m.end_date >= v_month_start
+  order by case when m.status = 'active' then 1 else 2 end asc, m.end_date desc
   limit 1;
 
-  if v_days_in_month > 0 then
-    v_attendance_pct := round(((v_month_days_present::numeric / v_days_in_month::numeric) * 100.0), 1);
+  if v_active_membership_start is not null and v_active_membership_end is not null then
+    v_eligible_start := greatest(v_month_start, v_active_membership_start);
+    v_eligible_end := least(v_effective_month_end, v_active_membership_end);
+
+    if v_eligible_start <= v_eligible_end then
+      -- Count eligible elapsed days excluding active membership freezes
+      select count(*) into v_eligible_days
+      from generate_series(v_eligible_start, v_eligible_end, interval '1 day') as s(day)
+      where not exists (
+        select 1
+        from public.membership_freezes f
+        where f.membership_id = v_membership_id
+          and f.start_date <= s.day::date
+          and f.end_date >= s.day::date
+      );
+    end if;
+  end if;
+
+  if v_eligible_days > 0 then
+    v_attendance_pct := round(((least(v_month_days_present, v_eligible_days)::numeric / v_eligible_days::numeric) * 100.0), 1);
+  else
+    v_attendance_pct := 0;
   end if;
 
   return jsonb_build_object(
@@ -8022,6 +8193,7 @@ begin
     'month_days_present', v_month_days_present,
     'current_streak', v_current_streak,
     'attendance_percentage', v_attendance_pct,
+    'eligible_days', v_eligible_days,
     'days_in_month', v_days_in_month
   );
 end;

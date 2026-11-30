@@ -21,7 +21,8 @@ function friendlyMessage(error: unknown): string {
 }
 
 /**
- * Searches members by code, name, phone, or QR string and computes active membership & attendance eligibility.
+ * Searches members by code, name, phone, or QR pass token via the hardened lookup_member_for_attendance RPC.
+ * Enforces strict least privilege, branch isolation, and server-side eligibility checks without direct table fallbacks.
  */
 export async function lookupMemberForAttendance(
   organizationId: string,
@@ -35,166 +36,18 @@ export async function lookupMemberForAttendance(
     const cleanQuery = query.trim();
     if (!cleanQuery) return { data: null, error: null };
 
-    // Try RPC first for server-validated lookup (validates permissions, branch access, and opaque pass tokens)
+    // Strictly invoke the SECURITY DEFINER lookup RPC (never perform direct-table queries for attendance lookup)
     const { data: rpcData, error: rpcErr } = await (supabase as any).rpc("lookup_member_for_attendance", {
       p_org_id: organizationId,
       p_query: cleanQuery,
       p_branch_id: branchId ?? null,
     });
 
-    if (!rpcErr) {
-      return { data: (rpcData as MemberLookupResult) ?? null, error: null };
-    }
-
-    // If query was an opaque pass token or caller has an application error (denied/suspended/etc), surface error directly
-    if (cleanQuery.startsWith("mpt_") || (rpcErr && !rpcErr.message?.includes("does not exist") && !rpcErr.message?.includes("function"))) {
+    if (rpcErr) {
       return { data: null, error: { message: friendlyMessage(rpcErr) } };
     }
 
-    // 1. Find member by code, phone, or full_name
-    let queryBuilder = (supabase as any)
-      .from("gym_members")
-      .select("id, code, full_name, first_name, last_name, phone, email, status, branch_id, branches(id, name)")
-      .eq("organization_id", organizationId);
-
-    // If query looks like a UUID (e.g. from QR)
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanQuery)) {
-      queryBuilder = queryBuilder.eq("id", cleanQuery);
-    } else {
-      queryBuilder = queryBuilder.or(
-        `code.ilike.%${cleanQuery}%,phone.ilike.%${cleanQuery}%,full_name.ilike.%${cleanQuery}%`,
-      );
-    }
-
-    const { data: members, error: memberErr } = await queryBuilder.limit(1);
-    if (memberErr) return { data: null, error: { message: friendlyMessage(memberErr) } };
-    if (!members || members.length === 0) return { data: null, error: null };
-
-    const member = members[0] as any;
-    const branchName = member.branches?.name ?? "Main Branch";
-
-    // 2. Check for open check-in
-    const { data: openCheckIn, error: checkInErr } = await (supabase as any)
-      .from("attendance_records")
-      .select("id, check_in_at, method, branch_id, branches(id, name)")
-      .eq("organization_id", organizationId)
-      .eq("member_id", member.id)
-      .is("check_out_at", null)
-      .order("check_in_at", { ascending: false })
-      .limit(1);
-
-    if (checkInErr) return { data: null, error: { message: friendlyMessage(checkInErr) } };
-
-    const activeRecord = openCheckIn && openCheckIn.length > 0 ? (openCheckIn[0] as any) : null;
-
-    // 3. Find latest membership
-    const { data: memberships, error: memErr } = await (supabase as any)
-      .from("memberships")
-      .select("id, status, start_date, end_date, membership_plans(id, name), membership_freezes(id, start_date, end_date)")
-      .eq("organization_id", organizationId)
-      .eq("member_id", member.id)
-      .order("end_date", { ascending: false })
-      .limit(5);
-
-    if (memErr) return { data: null, error: { message: friendlyMessage(memErr) } };
-
-    const today = new Date().toISOString().split("T")[0];
-    let selectedMembership: any = null;
-    let isFrozen = false;
-    let freezeEndDate: string | null = null;
-
-    if (memberships && memberships.length > 0) {
-      // Find an active membership covering today first
-      selectedMembership =
-        memberships.find(
-          (m: any) => m.status === "active" && m.start_date <= today && m.end_date >= today,
-        ) || memberships[0];
-
-      if (selectedMembership && selectedMembership.membership_freezes) {
-        const freezes = Array.isArray(selectedMembership.membership_freezes)
-          ? selectedMembership.membership_freezes
-          : [selectedMembership.membership_freezes];
-        const activeFreeze = freezes.find(
-          (f: any) => f && f.start_date <= today && f.end_date >= today,
-        );
-        if (activeFreeze) {
-          isFrozen = true;
-          freezeEndDate = activeFreeze.end_date;
-        }
-      }
-    }
-
-    // Determine eligibility and denial reason
-    let canCheckIn = true;
-    let denialReason: string | null = null;
-
-    if (member.status === "suspended") {
-      canCheckIn = false;
-      denialReason = "Member account is suspended.";
-    } else if (member.status === "inactive") {
-      canCheckIn = false;
-      denialReason = "Member account is inactive.";
-    } else if (activeRecord) {
-      canCheckIn = false;
-      denialReason = "Member already has an open check-in in progress.";
-    } else if (!selectedMembership) {
-      canCheckIn = false;
-      denialReason = "No membership found for member.";
-    } else if (selectedMembership.status === "pending") {
-      canCheckIn = false;
-      denialReason = "Membership is pending activation or payment.";
-    } else if (selectedMembership.status === "cancelled") {
-      canCheckIn = false;
-      denialReason = "Membership has been cancelled.";
-    } else if (selectedMembership.status === "expired" || selectedMembership.end_date < today) {
-      canCheckIn = false;
-      denialReason = `Membership expired on ${selectedMembership.end_date}.`;
-    } else if (selectedMembership.start_date > today) {
-      canCheckIn = false;
-      denialReason = `Membership starts on ${selectedMembership.start_date}.`;
-    } else if (isFrozen) {
-      canCheckIn = false;
-      denialReason = `Membership is currently frozen until ${freezeEndDate}.`;
-    }
-
-    return {
-      data: {
-        member: {
-          id: member.id,
-          code: member.code,
-          fullName: member.full_name,
-          firstName: member.first_name,
-          lastName: member.last_name,
-          phone: member.phone,
-          email: member.email,
-          status: member.status,
-          branchId: member.branch_id,
-          branchName,
-        },
-        membership: selectedMembership
-          ? {
-              id: selectedMembership.id,
-              planName: selectedMembership.membership_plans?.name ?? "Standard Plan",
-              status: selectedMembership.status,
-              startDate: selectedMembership.start_date,
-              endDate: selectedMembership.end_date,
-              isFrozen,
-              freezeEndDate,
-            }
-          : null,
-        activeCheckIn: activeRecord
-          ? {
-              recordId: activeRecord.id,
-              checkInAt: activeRecord.check_in_at,
-              branchName: activeRecord.branches?.name ?? "Unknown branch",
-              method: activeRecord.method,
-            }
-          : null,
-        canCheckIn,
-        denialReason,
-      },
-      error: null,
-    };
+    return { data: (rpcData as MemberLookupResult) ?? null, error: null };
   } catch (err) {
     return { data: null, error: { message: friendlyMessage(err) } };
   }
