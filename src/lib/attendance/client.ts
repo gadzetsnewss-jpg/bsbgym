@@ -5,6 +5,7 @@ import type {
   MemberAttendanceRow,
   MemberAttendanceStats,
   MemberLookupResult,
+  MemberPassToken,
   StaffAttendanceRow,
   StaffAttendanceStatus,
 } from "./types";
@@ -33,6 +34,22 @@ export async function lookupMemberForAttendance(
 
     const cleanQuery = query.trim();
     if (!cleanQuery) return { data: null, error: null };
+
+    // Try RPC first for server-validated lookup (validates permissions, branch access, and opaque pass tokens)
+    const { data: rpcData, error: rpcErr } = await (supabase as any).rpc("lookup_member_for_attendance", {
+      p_org_id: organizationId,
+      p_query: cleanQuery,
+      p_branch_id: branchId ?? null,
+    });
+
+    if (!rpcErr) {
+      return { data: (rpcData as MemberLookupResult) ?? null, error: null };
+    }
+
+    // If query was an opaque pass token or caller has an application error (denied/suspended/etc), surface error directly
+    if (cleanQuery.startsWith("mpt_") || (rpcErr && !rpcErr.message?.includes("does not exist") && !rpcErr.message?.includes("function"))) {
+      return { data: null, error: { message: friendlyMessage(rpcErr) } };
+    }
 
     // 1. Find member by code, phone, or full_name
     let queryBuilder = (supabase as any)
@@ -731,6 +748,64 @@ export async function loadMemberMyAttendanceStats(
         currentStreak: Number(raw.current_streak ?? 0),
         attendancePercentage: Number(raw.attendance_percentage ?? 0),
         daysInMonth: Number(raw.days_in_month ?? 30),
+      },
+      error: null,
+    };
+  } catch (err) {
+    return { data: null, error: { message: friendlyMessage(err) } };
+  }
+}
+
+/**
+ * Fetches or generates an authoritative server-issued opaque member pass token.
+ */
+export async function getOrCreateMemberPassToken(
+  organizationId: string,
+): Promise<{ data: MemberPassToken | null; error: { message: string } | null }> {
+  try {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return { data: null, error: { message: "Supabase client not initialized." } };
+
+    const { data, error } = await (supabase as any).rpc("get_or_create_member_pass_token", {
+      p_org_id: organizationId,
+    });
+
+    if (error) return { data: null, error: { message: friendlyMessage(error) } };
+
+    const res = data as any;
+    return {
+      data: {
+        token: res.token,
+        expiresAt: res.expires_at,
+      },
+      error: null,
+    };
+  } catch (err) {
+    return { data: null, error: { message: friendlyMessage(err) } };
+  }
+}
+
+/**
+ * Manually rotates an opaque member pass token.
+ */
+export async function rotateMemberPassToken(
+  organizationId: string,
+): Promise<{ data: MemberPassToken | null; error: { message: string } | null }> {
+  try {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return { data: null, error: { message: "Supabase client not initialized." } };
+
+    const { data, error } = await (supabase as any).rpc("rotate_member_pass_token", {
+      p_org_id: organizationId,
+    });
+
+    if (error) return { data: null, error: { message: friendlyMessage(error) } };
+
+    const res = data as any;
+    return {
+      data: {
+        token: res.token,
+        expiresAt: res.expires_at,
       },
       error: null,
     };

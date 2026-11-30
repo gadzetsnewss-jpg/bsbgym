@@ -3,6 +3,8 @@ import { Inter } from "next/font/google";
 import { ToastProvider } from "@/components/ui/toast";
 import "@/app/globals.css";
 
+import { ServiceWorkerRegister } from "@/components/pwa/service-worker-register";
+
 const inter = Inter({
   subsets: ["latin"],
   display: "swap",
@@ -13,6 +15,8 @@ export const viewport: Viewport = {
   themeColor: "#063C3B",
   width: "device-width",
   initialScale: 1,
+  maximumScale: 1,
+  viewportFit: "cover",
 };
 
 export const metadata: Metadata = {
@@ -25,8 +29,11 @@ export const metadata: Metadata = {
   applicationName: "BSB FitForge",
   appleWebApp: {
     capable: true,
-    statusBarStyle: "default",
-    title: "FitForge Trainer",
+    statusBarStyle: "black-translucent",
+    title: "BSB FitForge",
+  },
+  formatDetection: {
+    telephone: false,
   },
 };
 
@@ -37,7 +44,8 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className={inter.variable} suppressHydrationWarning>
-      <body className="min-h-screen bg-surface-muted" suppressHydrationWarning>
+      <body className="min-h-screen bg-surface-muted antialiased" suppressHydrationWarning>
+        <ServiceWorkerRegister />
         <ToastProvider>{children}</ToastProvider>
       </body>
     </html>

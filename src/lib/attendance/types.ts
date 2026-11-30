@@ -90,3 +90,8 @@ export interface MemberAttendanceStats {
   attendancePercentage: number;
   daysInMonth: number;
 }
+
+export interface MemberPassToken {
+  token: string;
+  expiresAt: string;
+}

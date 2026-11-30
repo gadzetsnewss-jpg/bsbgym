@@ -1,33 +1,55 @@
 "use client";
 
 import * as React from "react";
-import { Calendar, Flame, CheckCircle, Clock, QrCode, TrendingUp, RefreshCw } from "lucide-react";
+import { Calendar, Flame, CheckCircle, Clock, QrCode, TrendingUp, RefreshCw, ShieldCheck, Info } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useOrganization } from "@/components/auth/org-provider";
-import { loadMemberMyAttendanceStats, loadMemberAttendanceHistory } from "@/lib/attendance/client";
+import { loadMemberMyAttendanceStats, loadMemberAttendanceHistory, getOrCreateMemberPassToken, rotateMemberPassToken } from "@/lib/attendance/client";
+import { fetchLinkedGymMemberId, fetchGymMember, type GymMemberRow } from "@/lib/org/gym-members";
+import { MemberQrSvg } from "@/components/dashboard/role-home";
 import type { MemberAttendanceRow, MemberAttendanceStats } from "@/lib/attendance/types";
 
 export function MemberPortalAttendance() {
   const { organization, profile } = useOrganization();
 
+  const [member, setMember] = React.useState<GymMemberRow | null>(null);
   const [stats, setStats] = React.useState<MemberAttendanceStats | null>(null);
   const [records, setRecords] = React.useState<MemberAttendanceRow[]>([]);
+  const [passToken, setPassToken] = React.useState<string | null>(null);
+  const [rotatingToken, setRotatingToken] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
 
   const fetchData = React.useCallback(async () => {
     if (!organization?.id) return;
     setLoading(true);
 
-    const [statsRes, historyRes] = await Promise.all([
+    const [statsRes, historyRes, linkedRes, passRes] = await Promise.all([
       loadMemberMyAttendanceStats(organization.id),
       loadMemberAttendanceHistory(organization.id, { limit: 50 }),
+      profile?.id ? fetchLinkedGymMemberId(organization.id, profile.id) : Promise.resolve({ data: null, error: null }),
+      getOrCreateMemberPassToken(organization.id),
     ]);
 
     setLoading(false);
     if (statsRes.data) setStats(statsRes.data);
     if (historyRes.data) setRecords(historyRes.data);
-  }, [organization?.id]);
+    if (passRes.data?.token) setPassToken(passRes.data.token);
+    if (linkedRes.data) {
+      const gMember = await fetchGymMember(organization.id, linkedRes.data);
+      if (gMember.data) setMember(gMember.data);
+    }
+  }, [organization?.id, profile?.id]);
+
+  const handleRotatePass = async () => {
+    if (!organization?.id || rotatingToken) return;
+    setRotatingToken(true);
+    const res = await rotateMemberPassToken(organization.id);
+    setRotatingToken(false);
+    if (res.data?.token) {
+      setPassToken(res.data.token);
+    }
+  };
 
   React.useEffect(() => {
     void fetchData();
@@ -57,9 +79,9 @@ export function MemberPortalAttendance() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-ink">My Attendance</h1>
+          <h1 className="text-xl font-bold text-ink">My Attendance & Digital Pass</h1>
           <p className="text-xs text-neutral-500 mt-0.5">
-            Track your workout frequency, consistency streak, and check-in history.
+            Your personal QR gym pass, consistency streak, attendance rate, and check-in history.
           </p>
         </div>
         <Button
@@ -73,6 +95,55 @@ export function MemberPortalAttendance() {
           Refresh
         </Button>
       </div>
+
+      {/* Digital QR Pass Card */}
+      {member && (
+        <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#063C3B] via-[#0E8F8B] to-[#17C6C4] p-5 sm:p-6 text-white shadow-xl">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-6">
+            <div className="space-y-3 text-center sm:text-left flex-1">
+              <div className="flex items-center justify-center sm:justify-start gap-2 border-b border-white/20 pb-2.5">
+                <ShieldCheck className="size-4 text-teal-200" />
+                <span className="text-xs font-bold uppercase tracking-wider text-teal-100">
+                  {organization?.name ?? "BSB FitForge"} Member Pass
+                </span>
+                <span className="rounded-full bg-white/20 px-2 py-0.5 text-[10px] font-semibold text-white">
+                  {member.branchName || "Main Branch"}
+                </span>
+              </div>
+              <div>
+                <p className="text-xs font-medium uppercase text-teal-100/70">Member Name</p>
+                <h2 className="text-xl sm:text-2xl font-black text-white">{member.fullName}</h2>
+                <p className="font-mono text-xs font-bold tracking-wider text-teal-200 mt-0.5">
+                  ID: {member.code}
+                </p>
+              </div>
+              <div className="flex items-start gap-2 rounded-xl bg-black/20 p-2.5 text-[11px] text-teal-100/90 backdrop-blur-xs">
+                <Info className="size-4 text-teal-300 shrink-0 mt-0.5" />
+                <span>
+                  Present this QR pass to reception for contactless check-in. Showing the pass does not mark attendance.
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-col items-center shrink-0 rounded-2xl bg-white p-3.5 shadow-lg text-ink">
+              <MemberQrSvg code={passToken || member.code} size={130} />
+              <span className="mt-2 font-mono text-[11px] font-bold tracking-wider text-neutral-600">
+                {member.code}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleRotatePass()}
+                disabled={rotatingToken}
+                className="mt-1 flex items-center gap-1 rounded-full bg-teal-50 hover:bg-teal-100 text-teal-800 text-[10px] font-semibold px-2 py-0.5 transition"
+                title="Rotate to new dynamic secure pass token"
+              >
+                <RefreshCw className={`w-2.5 h-2.5 ${rotatingToken ? "animate-spin" : ""}`} />
+                <span>Rotate Pass</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* KPI Stats Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

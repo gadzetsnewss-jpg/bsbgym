@@ -60,6 +60,7 @@ import {
   type TrainerRecentMeasurementRow,
 } from "@/lib/org/gym-members";
 import { formatCurrency, formatDate, formatDateTime } from "@/lib/format";
+import { getOrCreateMemberPassToken } from "@/lib/attendance/client";
 
 function humanLabel(value: string) {
   return value
@@ -677,7 +678,7 @@ export function TrainerHome() {
   );
 }
 
-function MemberQrSvg({ code, size = 112 }: { code: string; size?: number }) {
+export function MemberQrSvg({ code, size = 112 }: { code: string; size?: number }) {
   const matrix = React.useMemo(() => {
     const grid: boolean[][] = Array.from({ length: 15 }, () => Array(15).fill(false));
     // Top-left 5x5 finder pattern
@@ -756,6 +757,7 @@ export function MemberHome() {
   const [sessions, setSessions] = React.useState<MemberPtSessionRow[]>([]);
   const [attendance, setAttendance] = React.useState<MemberAttendanceHistoryItem[]>([]);
   const [invoices, setInvoices] = React.useState<MemberInvoiceSummary[]>([]);
+  const [passToken, setPassToken] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [copiedCode, setCopiedCode] = React.useState(false);
@@ -779,16 +781,18 @@ export function MemberHome() {
       setSessions([]);
       setAttendance([]);
       setInvoices([]);
+      setPassToken(null);
       setLoading(false);
       return;
     }
-    const [memberResult, membershipResult, ptResult, attendanceResult, invoiceResult] =
+    const [memberResult, membershipResult, ptResult, attendanceResult, invoiceResult, tokenResult] =
       await Promise.all([
         fetchGymMember(orgId, linked.data),
         fetchMemberActiveMembership(orgId, linked.data),
         fetchMemberPtSessions(orgId, linked.data),
         fetchMemberAttendanceHistory(orgId, linked.data, 5),
         fetchMemberRecentInvoices(orgId, linked.data, 5),
+        getOrCreateMemberPassToken(orgId),
       ]);
     setLoading(false);
     if (memberResult.error) {
@@ -800,6 +804,9 @@ export function MemberHome() {
     setSessions(ptResult.data ?? []);
     setAttendance(attendanceResult.data ?? []);
     setInvoices(invoiceResult.data ?? []);
+    if (tokenResult.data?.token) {
+      setPassToken(tokenResult.data.token);
+    }
   }, [orgId, userId]);
 
   React.useEffect(() => {
@@ -940,7 +947,7 @@ export function MemberHome() {
           </div>
 
           <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3 shadow-xs">
-            <MemberQrSvg code={member.code} size={120} />
+            <MemberQrSvg code={passToken || member.code} size={120} />
           </div>
 
           <div className="w-full">

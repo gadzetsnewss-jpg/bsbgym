@@ -6638,27 +6638,33 @@ revoke all on function public.void_invoice(uuid, text) from public, anon;
 grant execute on function public.void_invoice(uuid, text) to authenticated;
 
 -- Migration: 20261127000046_complete_attendance_management.sql
--- Description: Complete Production-Grade Member & Staff Attendance Management System
+-- Description: Complete Production-Grade Member & Staff Attendance Management System with Hardened Security
 -- =============================================================================
--- Features:
+-- Features & Security Controls:
 -- 1. Hardened Member Attendance:
 --    - Enforces database row-level locking on gym_members to serialize concurrent check-ins.
 --    - Rejects suspended or inactive member accounts.
 --    - Rejects pending, cancelled, expired, or non-existent memberships.
 --    - Rejects check-in during active membership freeze.
 --    - Rejects duplicate active/open check-in (check_out_at IS NULL).
+--    - Server-authoritative check-in and check-out timestamps (statement_timestamp()).
 --    - New check_out_member_attendance RPC for front-desk and manager check-out.
---    - New lookup_member_for_attendance RPC for fast QR/Code/Phone/Name front desk lookup.
--- 2. Complete Staff Attendance System:
+-- 2. Member Pass Token (Cryptographic Opaque Token):
+--    - Dedicated public.member_pass_tokens table with scoped RLS.
+--    - get_or_create_member_pass_token & rotate_member_pass_token RPCs generating unguessable 192-bit tokens.
+--    - lookup_member_for_attendance RPC: strictly permission-gated (attendance.create/manage), denies members.
+--    - Single-use and replay prevention: pass tokens are marked used upon check-in and expire after 24 hours.
+-- 3. Complete Staff Attendance System:
 --    - Dedicated public.staff_attendance_records table.
---    - Scoped RLS: staff/trainers can view only their own attendance; managers/owners can view all staff in branch.
---    - Self-service staff_clock_in and staff_clock_out RPCs with authoritative server timestamps.
+--    - Scoped RLS: staff/trainers can view only their own attendance; managers/owners require attendance.view and branch access.
+--    - Self-service staff_clock_in and staff_clock_out RPCs with authoritative statement_timestamp().
 --    - Concurrency safety: enforces partial unique index preventing duplicate open shifts per staff member.
---    - Authorized correct_staff_attendance RPC requiring mandatory reason and audit metadata.
---    - admin_record_staff_attendance RPC for manual entry by authorized personnel.
--- 3. Attendance Analytics & Aggregates:
---    - get_daily_attendance_summary RPC for real database KPIs.
---    - get_member_attendance_stats RPC for member portal streak and percentage calculations.
+--    - Authorized correct_staff_attendance RPC requiring mandatory reason, audit metadata and attendance.manage.
+--    - admin_record_staff_attendance RPC for manual entry by authorized personnel with attendance.manage.
+-- 4. Attendance Analytics & Aggregates:
+--    - get_daily_attendance_summary: strictly requires attendance.view or attendance.manage, validates branch access, and denies members.
+--    - get_member_attendance_stats: members can only read their own linked stats; staff require attendance.view/manage and branch access.
+--    - Explicit, per-function REVOKE and GRANT statements (no blanket schema revokes).
 -- =============================================================================
 
 -- ---------------------------------------------------------------------------
@@ -6672,7 +6678,7 @@ create table if not exists public.staff_attendance_records (
   user_id uuid not null references auth.users(id) on delete cascade,
   org_member_id uuid references public.organization_members(id) on delete set null,
   trainer_id uuid references public.trainers(id) on delete set null,
-  check_in_at timestamptz not null default now(),
+  check_in_at timestamptz not null default statement_timestamp(),
   check_out_at timestamptz,
   status text not null default 'present'
     check (status in ('present', 'late', 'half_day', 'absent', 'on_leave')),
@@ -6684,8 +6690,8 @@ create table if not exists public.staff_attendance_records (
   corrected_by uuid references auth.users(id) on delete set null,
   corrected_at timestamptz,
   device_metadata jsonb not null default '{}'::jsonb,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
+  created_at timestamptz not null default statement_timestamp(),
+  updated_at timestamptz not null default statement_timestamp(),
   check (check_out_at is null or check_out_at >= check_in_at)
 );
 
@@ -6694,7 +6700,7 @@ alter table public.staff_attendance_records drop constraint if exists staff_atte
 alter table public.staff_attendance_records add constraint staff_attendance_branch_org_fkey
   foreign key (organization_id, branch_id) references public.branches(organization_id, id);
 
--- Indexes
+-- Indexes for staff attendance
 create unique index if not exists staff_attendance_open_shift_idx
   on public.staff_attendance_records(organization_id, user_id)
   where check_out_at is null;
@@ -6743,7 +6749,434 @@ create policy "staff attendance select policy"
   );
 
 -- ---------------------------------------------------------------------------
--- 3. Hardened RPC: create_attendance_record (Member Check-in)
+-- 3. Table: public.member_pass_tokens (Cryptographic Opaque Token Pass)
+-- ---------------------------------------------------------------------------
+
+create table if not exists public.member_pass_tokens (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  member_id uuid not null references public.gym_members(id) on delete cascade,
+  token text not null unique,
+  expires_at timestamptz not null,
+  used_at timestamptz,
+  created_at timestamptz not null default statement_timestamp(),
+  revoked_at timestamptz,
+  created_by uuid references auth.users(id) on delete set null
+);
+
+create index if not exists member_pass_tokens_lookup_idx
+  on public.member_pass_tokens(token)
+  where revoked_at is null and used_at is null;
+
+create index if not exists member_pass_tokens_member_idx
+  on public.member_pass_tokens(organization_id, member_id, created_at desc);
+
+alter table public.member_pass_tokens enable row level security;
+
+drop policy if exists "members view own pass tokens" on public.member_pass_tokens;
+create policy "members view own pass tokens"
+  on public.member_pass_tokens for select
+  to authenticated
+  using (
+    public.is_org_member(organization_id)
+    and (
+      member_id = public.linked_gym_member_id(organization_id)
+      or (
+        public.user_has_permission(organization_id, 'attendance.create')
+        or public.user_has_permission(organization_id, 'attendance.manage')
+      )
+    )
+  );
+
+-- ---------------------------------------------------------------------------
+-- 4. RPC: get_or_create_member_pass_token (Member Pass Issuance)
+-- ---------------------------------------------------------------------------
+
+create or replace function public.get_or_create_member_pass_token(
+  p_org_id uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id uuid;
+  v_member_id uuid;
+  v_member_status text;
+  v_token text;
+  v_expires_at timestamptz;
+  v_rec record;
+begin
+  v_user_id := auth.uid();
+  if v_user_id is null then
+    raise exception 'not authenticated';
+  end if;
+
+  if not public.is_org_member(p_org_id) then
+    raise exception 'not an organization member';
+  end if;
+
+  v_member_id := public.linked_gym_member_id(p_org_id);
+  if v_member_id is null then
+    raise exception 'access denied: only linked gym members can generate a pass token';
+  end if;
+
+  select status into v_member_status
+  from public.gym_members
+  where id = v_member_id and organization_id = p_org_id;
+
+  if v_member_status is null then
+    raise exception 'member record not found';
+  elsif v_member_status = 'suspended' then
+    raise exception 'member account is suspended';
+  elsif v_member_status = 'inactive' then
+    raise exception 'member account is inactive';
+  elsif v_member_status <> 'active' then
+    raise exception 'member account is not active';
+  end if;
+
+  -- Check if an unexpired, unrevoked, unused token exists with at least 15 minutes validity remaining
+  select token, expires_at into v_rec
+  from public.member_pass_tokens
+  where organization_id = p_org_id
+    and member_id = v_member_id
+    and revoked_at is null
+    and used_at is null
+    and expires_at > (statement_timestamp() + interval '15 minutes')
+  order by created_at desc
+  limit 1;
+
+  if v_rec.token is not null then
+    return jsonb_build_object(
+      'token', v_rec.token,
+      'expires_at', v_rec.expires_at
+    );
+  end if;
+
+  -- Revoke any previous active tokens for this member
+  update public.member_pass_tokens
+  set revoked_at = statement_timestamp()
+  where organization_id = p_org_id
+    and member_id = v_member_id
+    and revoked_at is null
+    and used_at is null;
+
+  -- Generate unguessable opaque cryptographic token (192-bit entropy)
+  v_token := 'mpt_' || encode(gen_random_bytes(24), 'hex');
+  v_expires_at := statement_timestamp() + interval '24 hours';
+
+  insert into public.member_pass_tokens (
+    organization_id, member_id, token, expires_at, created_at, created_by
+  ) values (
+    p_org_id, v_member_id, v_token, v_expires_at, statement_timestamp(), v_user_id
+  );
+
+  return jsonb_build_object(
+    'token', v_token,
+    'expires_at', v_expires_at
+  );
+end;
+$$;
+
+revoke all on function public.get_or_create_member_pass_token(uuid) from public, anon;
+grant execute on function public.get_or_create_member_pass_token(uuid) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 5. RPC: rotate_member_pass_token (Member Pass Refresh/Rotation)
+-- ---------------------------------------------------------------------------
+
+create or replace function public.rotate_member_pass_token(
+  p_org_id uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id uuid;
+  v_member_id uuid;
+  v_member_status text;
+  v_token text;
+  v_expires_at timestamptz;
+begin
+  v_user_id := auth.uid();
+  if v_user_id is null then
+    raise exception 'not authenticated';
+  end if;
+
+  if not public.is_org_member(p_org_id) then
+    raise exception 'not an organization member';
+  end if;
+
+  v_member_id := public.linked_gym_member_id(p_org_id);
+  if v_member_id is null then
+    raise exception 'access denied: only linked gym members can rotate a pass token';
+  end if;
+
+  select status into v_member_status
+  from public.gym_members
+  where id = v_member_id and organization_id = p_org_id;
+
+  if v_member_status <> 'active' then
+    raise exception 'member account is not active';
+  end if;
+
+  -- Revoke all active tokens
+  update public.member_pass_tokens
+  set revoked_at = statement_timestamp()
+  where organization_id = p_org_id
+    and member_id = v_member_id
+    and revoked_at is null
+    and used_at is null;
+
+  v_token := 'mpt_' || encode(gen_random_bytes(24), 'hex');
+  v_expires_at := statement_timestamp() + interval '24 hours';
+
+  insert into public.member_pass_tokens (
+    organization_id, member_id, token, expires_at, created_at, created_by
+  ) values (
+    p_org_id, v_member_id, v_token, v_expires_at, statement_timestamp(), v_user_id
+  );
+
+  return jsonb_build_object(
+    'token', v_token,
+    'expires_at', v_expires_at
+  );
+end;
+$$;
+
+revoke all on function public.rotate_member_pass_token(uuid) from public, anon;
+grant execute on function public.rotate_member_pass_token(uuid) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 6. RPC: lookup_member_for_attendance (Front-desk QR & Code Lookup)
+-- ---------------------------------------------------------------------------
+
+create or replace function public.lookup_member_for_attendance(
+  p_org_id uuid,
+  p_query text,
+  p_branch_id uuid default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_caller_role text;
+  v_clean_q text;
+  v_member_id uuid;
+  v_member record;
+  v_active_record record;
+  v_membership record;
+  v_freeze record;
+  v_today date;
+  v_can_check_in boolean := true;
+  v_denial_reason text := null;
+  v_is_frozen boolean := false;
+  v_freeze_end date := null;
+begin
+  if auth.uid() is null then
+    raise exception 'not authenticated';
+  end if;
+
+  if not public.is_org_member(p_org_id) then
+    raise exception 'not an organization member';
+  end if;
+
+  v_caller_role := public.current_org_role_slug(p_org_id);
+  if v_caller_role = 'member' then
+    raise exception 'access denied: members cannot perform attendance lookup';
+  end if;
+
+  if not (
+    public.user_has_permission(p_org_id, 'attendance.create')
+    or public.user_has_permission(p_org_id, 'attendance.manage')
+  ) then
+    raise exception 'insufficient attendance privileges';
+  end if;
+
+  if p_branch_id is not null then
+    perform public.require_branch_in_org(p_org_id, p_branch_id);
+    if not public.user_has_branch_access(p_org_id, p_branch_id) then
+      raise exception 'insufficient branch privileges';
+    end if;
+  end if;
+
+  v_clean_q := trim(p_query);
+  if v_clean_q is null or v_clean_q = '' then
+    return null;
+  end if;
+
+  -- 1. Check if query is an opaque Member Pass Token
+  if v_clean_q like 'mpt_%' then
+    select member_id into v_member_id
+    from public.member_pass_tokens
+    where organization_id = p_org_id
+      and token = v_clean_q
+      and revoked_at is null
+      and used_at is null
+      and expires_at > statement_timestamp()
+    limit 1;
+
+    if v_member_id is null then
+      raise exception 'invalid, expired, or already used pass token';
+    end if;
+  -- 2. Check if query is UUID
+  elsif v_clean_q ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+    select id into v_member_id
+    from public.gym_members
+    where organization_id = p_org_id
+      and id = v_clean_q::uuid
+    limit 1;
+  -- 3. Code, phone, or name search
+  else
+    select id into v_member_id
+    from public.gym_members
+    where organization_id = p_org_id
+      and (
+        code ilike v_clean_q
+        or phone ilike v_clean_q
+        or full_name ilike ('%' || v_clean_q || '%')
+      )
+    order by
+      case when code ilike v_clean_q then 1
+           when phone ilike v_clean_q then 2
+           else 3 end asc
+    limit 1;
+  end if;
+
+  if v_member_id is null then
+    return null;
+  end if;
+
+  -- Fetch member record and branch name
+  select m.*, b.name as branch_name into v_member
+  from public.gym_members m
+  left join public.branches b on b.id = m.branch_id
+  where m.id = v_member_id and m.organization_id = p_org_id;
+
+  if v_member.id is null then
+    return null;
+  end if;
+
+  v_today := (timezone('utc', statement_timestamp()))::date;
+
+  -- Check open check-in
+  select r.id, r.check_in_at, r.method, b.name as branch_name into v_active_record
+  from public.attendance_records r
+  left join public.branches b on b.id = r.branch_id
+  where r.organization_id = p_org_id
+    and r.member_id = v_member_id
+    and r.check_out_at is null
+  order by r.check_in_at desc
+  limit 1;
+
+  -- Fetch latest membership
+  select m.id, m.status, m.start_date, m.end_date, p.name as plan_name into v_membership
+  from public.memberships m
+  left join public.membership_plans p on p.id = m.plan_id
+  where m.organization_id = p_org_id
+    and m.member_id = v_member_id
+  order by
+    case when m.status = 'active' and m.start_date <= v_today and m.end_date >= v_today then 1
+         when m.status = 'active' then 2
+         when m.status = 'pending' then 3
+         when m.status = 'expired' then 4
+         else 5 end asc,
+    m.end_date desc
+  limit 1;
+
+  -- Check active freeze
+  if v_membership.id is not null then
+    select f.start_date, f.end_date into v_freeze
+    from public.membership_freezes f
+    where f.membership_id = v_membership.id
+      and f.start_date <= v_today
+      and f.end_date >= v_today
+    order by f.end_date desc
+    limit 1;
+
+    if v_freeze.start_date is not null then
+      v_is_frozen := true;
+      v_freeze_end := v_freeze.end_date;
+    end if;
+  end if;
+
+  -- Evaluate check-in eligibility
+  if v_member.status = 'suspended' then
+    v_can_check_in := false;
+    v_denial_reason := 'Member account is suspended.';
+  elsif v_member.status = 'inactive' then
+    v_can_check_in := false;
+    v_denial_reason := 'Member account is inactive.';
+  elsif v_member.status <> 'active' then
+    v_can_check_in := false;
+    v_denial_reason := 'Member account is not active.';
+  elsif v_active_record.id is not null then
+    v_can_check_in := false;
+    v_denial_reason := 'Member already has an open check-in in progress.';
+  elsif v_membership.id is null then
+    v_can_check_in := false;
+    v_denial_reason := 'No membership found for member.';
+  elsif v_membership.status = 'pending' then
+    v_can_check_in := false;
+    v_denial_reason := 'Membership is pending activation or payment.';
+  elsif v_membership.status = 'cancelled' then
+    v_can_check_in := false;
+    v_denial_reason := 'Membership has been cancelled.';
+  elsif v_membership.status = 'expired' or v_membership.end_date < v_today then
+    v_can_check_in := false;
+    v_denial_reason := 'Membership expired on ' || v_membership.end_date::text || '.';
+  elsif v_membership.start_date > v_today then
+    v_can_check_in := false;
+    v_denial_reason := 'Membership starts on ' || v_membership.start_date::text || '.';
+  elsif v_is_frozen then
+    v_can_check_in := false;
+    v_denial_reason := 'Membership is currently frozen until ' || v_freeze_end::text || '.';
+  end if;
+
+  return jsonb_build_object(
+    'member', jsonb_build_object(
+      'id', v_member.id,
+      'code', v_member.code,
+      'fullName', v_member.full_name,
+      'firstName', v_member.first_name,
+      'lastName', v_member.last_name,
+      'phone', v_member.phone,
+      'email', v_member.email,
+      'status', v_member.status,
+      'branchId', v_member.branch_id,
+      'branchName', coalesce(v_member.branch_name, 'Main Branch')
+    ),
+    'membership', case when v_membership.id is not null then jsonb_build_object(
+      'id', v_membership.id,
+      'planName', coalesce(v_membership.plan_name, 'Standard Plan'),
+      'status', v_membership.status,
+      'startDate', v_membership.start_date,
+      'endDate', v_membership.end_date,
+      'isFrozen', v_is_frozen,
+      'freezeEndDate', v_freeze_end
+    ) else null end,
+    'activeCheckIn', case when v_active_record.id is not null then jsonb_build_object(
+      'recordId', v_active_record.id,
+      'checkInAt', v_active_record.check_in_at,
+      'branchName', coalesce(v_active_record.branch_name, 'Unknown branch'),
+      'method', v_active_record.method
+    ) else null end,
+    'canCheckIn', v_can_check_in,
+    'denialReason', v_denial_reason
+  );
+end;
+$$;
+
+revoke all on function public.lookup_member_for_attendance(uuid, text, uuid) from public, anon;
+grant execute on function public.lookup_member_for_attendance(uuid, text, uuid) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 7. Hardened RPC: create_attendance_record (Member Check-in)
 -- ---------------------------------------------------------------------------
 
 create or replace function public.create_attendance_record(
@@ -6803,7 +7236,8 @@ begin
     raise exception 'method is invalid';
   end if;
 
-  v_check_in := coalesce(p_check_in_at, timezone('utc', now()));
+  -- Enforce server-side authoritative timestamp (rejecting client timestamp tampering)
+  v_check_in := statement_timestamp();
   v_check_date := (timezone('utc', v_check_in))::date;
 
   -- 3. Check for open check-in
@@ -6817,7 +7251,6 @@ begin
   end if;
 
   -- 4. Active Membership validation
-  -- Look up membership status
   select m.status into v_membership_status
   from public.memberships m
   where m.member_id = p_member_id
@@ -6875,6 +7308,14 @@ begin
   )
   returning id into v_id;
 
+  -- 7. Invalidate any active pass tokens for this member upon successful check-in (prevents replay/screenshot sharing)
+  update public.member_pass_tokens
+  set used_at = statement_timestamp()
+  where organization_id = p_org_id
+    and member_id = p_member_id
+    and used_at is null
+    and revoked_at is null;
+
   return v_id;
 end;
 $$;
@@ -6883,7 +7324,7 @@ revoke all on function public.create_attendance_record(uuid, uuid, uuid, timesta
 grant execute on function public.create_attendance_record(uuid, uuid, uuid, timestamptz, text, text) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 4. Hardened RPC: check_out_member_attendance
+-- 8. Hardened RPC: check_out_member_attendance
 -- ---------------------------------------------------------------------------
 
 create or replace function public.check_out_member_attendance(
@@ -6930,7 +7371,8 @@ begin
     raise exception 'member has already checked out';
   end if;
 
-  v_out := coalesce(p_check_out_at, timezone('utc', now()));
+  -- Server-authoritative check-out timestamp
+  v_out := statement_timestamp();
   if v_out < v_rec.check_in_at then
     raise exception 'check-out cannot be before check-in';
   end if;
@@ -6946,7 +7388,7 @@ revoke all on function public.check_out_member_attendance(uuid, uuid, timestampt
 grant execute on function public.check_out_member_attendance(uuid, uuid, timestamptz, text) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 5. RPC: staff_clock_in (Self-Service Staff / Trainer Clock-In)
+-- 9. RPC: staff_clock_in (Self-Service Staff / Trainer Clock-In)
 -- ---------------------------------------------------------------------------
 
 create or replace function public.staff_clock_in(
@@ -7022,7 +7464,7 @@ begin
     raise exception 'invalid attendance method';
   end if;
 
-  v_now := timezone('utc', now());
+  v_now := statement_timestamp();
 
   insert into public.staff_attendance_records (
     organization_id,
@@ -7061,7 +7503,7 @@ revoke all on function public.staff_clock_in(uuid, uuid, text, text, jsonb) from
 grant execute on function public.staff_clock_in(uuid, uuid, text, text, jsonb) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 6. RPC: staff_clock_out (Self-Service Staff / Trainer Clock-Out)
+-- 10. RPC: staff_clock_out (Self-Service Staff / Trainer Clock-Out)
 -- ---------------------------------------------------------------------------
 
 create or replace function public.staff_clock_out(
@@ -7112,7 +7554,7 @@ begin
     raise exception 'shift is already clocked out';
   end if;
 
-  v_now := timezone('utc', now());
+  v_now := statement_timestamp();
   v_hours := round((extract(epoch from (v_now - v_record.check_in_at)) / 3600.0)::numeric, 2);
 
   update public.staff_attendance_records
@@ -7129,7 +7571,7 @@ revoke all on function public.staff_clock_out(uuid, uuid, text, jsonb) from publ
 grant execute on function public.staff_clock_out(uuid, uuid, text, jsonb) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 7. RPC: correct_staff_attendance (Owner / Admin Attendance Correction)
+-- 11. RPC: correct_staff_attendance (Owner / Admin Attendance Correction)
 -- ---------------------------------------------------------------------------
 
 create or replace function public.correct_staff_attendance(
@@ -7203,9 +7645,9 @@ begin
       working_hours = v_hours,
       correction_reason = v_reason,
       corrected_by = auth.uid(),
-      corrected_at = timezone('utc', now()),
+      corrected_at = statement_timestamp(),
       notes = coalesce(nullif(trim(p_notes), ''), notes),
-      updated_at = timezone('utc', now())
+      updated_at = statement_timestamp()
   where id = p_record_id;
 end;
 $$;
@@ -7214,7 +7656,7 @@ revoke all on function public.correct_staff_attendance(uuid, uuid, timestamptz, 
 grant execute on function public.correct_staff_attendance(uuid, uuid, timestamptz, timestamptz, text, text, text) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 8. RPC: admin_record_staff_attendance (Manual Entry by Authorized Staff)
+-- 12. RPC: admin_record_staff_attendance (Manual Entry by Authorized Staff)
 -- ---------------------------------------------------------------------------
 
 create or replace function public.admin_record_staff_attendance(
@@ -7284,7 +7726,7 @@ begin
     v_hours := round((extract(epoch from (p_check_out_at - p_check_in_at)) / 3600.0)::numeric, 2);
   end if;
 
-  v_now := timezone('utc', now());
+  v_now := statement_timestamp();
 
   insert into public.staff_attendance_records (
     organization_id,
@@ -7331,7 +7773,7 @@ revoke all on function public.admin_record_staff_attendance(uuid, uuid, uuid, ti
 grant execute on function public.admin_record_staff_attendance(uuid, uuid, uuid, timestamptz, timestamptz, text, text, text) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 9. RPC: get_daily_attendance_summary (Real Database Analytics)
+-- 13. RPC: get_daily_attendance_summary (Real Database Analytics & Permission-Gated)
 -- ---------------------------------------------------------------------------
 
 create or replace function public.get_daily_attendance_summary(
@@ -7363,7 +7805,28 @@ begin
     raise exception 'not an organization member';
   end if;
 
-  v_date := coalesce(p_date, (timezone('utc', now()))::date);
+  -- Strictly reject member role: members must never access staff attendance KPIs
+  if public.current_org_role_slug(p_org_id) = 'member' then
+    raise exception 'access denied: members cannot view attendance summary KPIs';
+  end if;
+
+  -- Require attendance.view or attendance.manage permission
+  if not (
+    public.user_has_permission(p_org_id, 'attendance.view')
+    or public.user_has_permission(p_org_id, 'attendance.manage')
+  ) then
+    raise exception 'insufficient attendance privileges';
+  end if;
+
+  -- Validate requested branch access
+  if p_branch_id is not null then
+    perform public.require_branch_in_org(p_org_id, p_branch_id);
+    if not public.user_has_branch_access(p_org_id, p_branch_id) then
+      raise exception 'insufficient branch privileges';
+    end if;
+  end if;
+
+  v_date := coalesce(p_date, (timezone('utc', statement_timestamp()))::date);
   v_start := v_date::timestamptz;
   v_end := (v_date + 1)::timestamptz;
 
@@ -7413,7 +7876,7 @@ revoke all on function public.get_daily_attendance_summary(uuid, uuid, date) fro
 grant execute on function public.get_daily_attendance_summary(uuid, uuid, date) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 10. RPC: get_member_attendance_stats (Member Portal Streak & Rates)
+-- 14. RPC: get_member_attendance_stats (Member Portal Streak & Rates with Row Isolation)
 -- ---------------------------------------------------------------------------
 
 create or replace function public.get_member_attendance_stats(
@@ -7428,6 +7891,7 @@ set search_path = public
 as $$
 declare
   v_target_member_id uuid;
+  v_member_branch_id uuid;
   v_role text;
   v_month_start timestamptz;
   v_month_end timestamptz;
@@ -7448,24 +7912,49 @@ begin
     raise exception 'not authenticated';
   end if;
 
+  if not public.is_org_member(p_org_id) then
+    raise exception 'not an organization member';
+  end if;
+
   v_role := public.current_org_role_slug(p_org_id);
   if v_role = 'member' then
     v_target_member_id := public.linked_gym_member_id(p_org_id);
+    if v_target_member_id is null then
+      raise exception 'no linked member profile found';
+    end if;
+    if p_member_id is not null and p_member_id <> v_target_member_id then
+      raise exception 'access denied: members can only view their own attendance stats';
+    end if;
   else
+    -- Staff / Managers must have attendance.view or attendance.manage permission
+    if not (
+      public.user_has_permission(p_org_id, 'attendance.view')
+      or public.user_has_permission(p_org_id, 'attendance.manage')
+    ) then
+      raise exception 'insufficient attendance privileges';
+    end if;
+
     v_target_member_id := p_member_id;
+    if v_target_member_id is null then
+      raise exception 'member_id is required';
+    end if;
+
+    -- Validate member exists in org and caller has branch access
+    select branch_id into v_member_branch_id
+    from public.gym_members
+    where id = v_target_member_id
+      and organization_id = p_org_id;
+
+    if v_member_branch_id is null then
+      raise exception 'member not found in organization';
+    end if;
+
+    if not public.user_has_branch_access(p_org_id, v_member_branch_id) then
+      raise exception 'insufficient branch privileges for member branch';
+    end if;
   end if;
 
-  if v_target_member_id is null then
-    return jsonb_build_object(
-      'total_visits', 0,
-      'month_visits', 0,
-      'month_days_present', 0,
-      'current_streak', 0,
-      'attendance_percentage', 0
-    );
-  end if;
-
-  v_today := (timezone('utc', now()))::date;
+  v_today := (timezone('utc', statement_timestamp()))::date;
   v_month_start := date_trunc('month', v_today)::timestamptz;
   v_month_end := (date_trunc('month', v_today) + interval '1 month')::timestamptz;
   v_days_in_month := extract(day from (date_trunc('month', v_today) + interval '1 month - 1 day'));
@@ -7540,3 +8029,4 @@ $$;
 
 revoke all on function public.get_member_attendance_stats(uuid, uuid) from public, anon;
 grant execute on function public.get_member_attendance_stats(uuid, uuid) to authenticated;
+

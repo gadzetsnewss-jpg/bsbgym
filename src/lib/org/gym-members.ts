@@ -1167,3 +1167,40 @@ export async function fetchMemberRecentInvoices(
     error: null,
   };
 }
+
+export interface MemberFreezeRecord {
+  id: string;
+  startDate: string;
+  endDate: string;
+  days: number;
+  reason: string | null;
+  createdAt: string;
+}
+
+export async function fetchMemberFreezeHistory(
+  organizationId: string,
+  membershipId: string,
+): Promise<OrgResult<MemberFreezeRecord[]>> {
+  const supabase = clientOrNull();
+  if (!supabase) return { data: null, error: { message: "Supabase is not configured." } };
+
+  const { data, error } = await supabase
+    .from("membership_freezes" as AnyTable)
+    .select("id, start_date, end_date, days, reason, created_at")
+    .eq("organization_id", organizationId)
+    .eq("membership_id" as "id", membershipId)
+    .order("start_date" as "created_at", { ascending: false });
+
+  if (error) return { data: null, error: { message: friendlyMessage(error) } };
+  return {
+    data: ((data ?? []) as unknown as Record<string, unknown>[]).map((row) => ({
+      id: String(row.id),
+      startDate: String(row.start_date || ""),
+      endDate: String(row.end_date || ""),
+      days: Number(row.days || 0),
+      reason: row.reason ? String(row.reason) : null,
+      createdAt: String(row.created_at || ""),
+    })),
+    error: null,
+  };
+}

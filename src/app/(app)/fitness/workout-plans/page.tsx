@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
-import { OperationsList } from "@/components/operations/operations-screens";
+import { WorkoutPlansHome } from "@/components/fitness/workout-plans-home";
 
 export const metadata: Metadata = { title: "Workout plans" };
 
 export default function WorkoutPlansPage() {
-  return <OperationsList resource="workout_plans" />;
+  return <WorkoutPlansHome />;
 }

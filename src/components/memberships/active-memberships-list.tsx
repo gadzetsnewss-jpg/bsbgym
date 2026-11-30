@@ -44,6 +44,7 @@ import {
 } from "@/lib/org/memberships";
 import { fetchMembershipPlansForInvoice } from "@/lib/billing/client";
 import { RecordPaymentForm } from "@/components/billing/record-payment-form";
+import { MemberMyMembershipView } from "@/components/memberships/member-my-membership-view";
 
 const STATUS_FILTER_OPTIONS = [
   { value: "all", label: "Active & Partial Paid (Default)" },
@@ -102,7 +103,18 @@ function paymentStatusLabel(status: ActiveMembershipRow["paymentStatus"]) {
 export function ActiveMembershipsList() {
   const router = useRouter();
   const { toast } = useToast();
-  const { organization, branches, can } = useOrganization();
+  const { organization, branches, can, hasRole } = useOrganization();
+  const [cookiePortal, setCookiePortal] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (typeof document !== "undefined") {
+      const match = document.cookie.split("; ").find((row) => row.startsWith("bsb_portal="));
+      if (match) setCookiePortal(decodeURIComponent(match.split("=")[1]));
+    }
+  }, []);
+
+  const isMember = hasRole(["member"]) || cookiePortal === "member";
+
   const orgId = organization?.id;
   const currency = organization?.currency ?? "INR";
 
@@ -432,6 +444,10 @@ export function ActiveMembershipsList() {
       },
     },
   ];
+
+  if (isMember) {
+    return <MemberMyMembershipView />;
+  }
 
   return (
     <div className="space-y-6">

@@ -22,6 +22,7 @@ import { ErrorState } from "@/components/ui/error-state";
 import { LoadingState } from "@/components/ui/loading-state";
 import { useOrganization } from "@/components/auth/org-provider";
 import {
+  fetchLinkedGymMemberId,
   fetchLinkedTrainerId,
   fetchMemberMeasurements,
   fetchMemberProgress,
@@ -39,6 +40,7 @@ export function ProgressAndMeasurementsScreen() {
   const { organization, profile, hasRole } = useOrganization();
   const orgId = organization?.id;
   const isTrainer = hasRole(["trainer"]);
+  const isMember = hasRole(["member"]);
 
   const [members, setMembers] = React.useState<SelectOption[]>([]);
   const [selectedMemberId, setSelectedMemberId] = React.useState(initialMemberId);
@@ -61,7 +63,14 @@ export function ProgressAndMeasurementsScreen() {
       setLoadingMembers(true);
       setError(null);
 
-      if (isTrainer && profile?.id) {
+      if (isMember && profile?.id) {
+        const linked = await fetchLinkedGymMemberId(organizationId, profile.id);
+        if (!active) return;
+        if (linked.data) {
+          setSelectedMemberId(linked.data);
+          setMembers([{ value: linked.data, label: "My Profile" }]);
+        }
+      } else if (isTrainer && profile?.id) {
         const linked = await fetchLinkedTrainerId(organizationId, profile.id);
         if (!active) return;
         if (!linked.data) {
@@ -189,7 +198,7 @@ export function ProgressAndMeasurementsScreen() {
         description="Comprehensive member body composition, measurements history, and progress logs."
         icon={LineChart}
         actions={
-          selectedMemberId ? (
+          !isMember && selectedMemberId ? (
             <div className="flex flex-wrap items-center gap-2">
               <ButtonLink
                 href={`/fitness/measurements/add?memberId=${selectedMemberId}`}
@@ -212,38 +221,40 @@ export function ProgressAndMeasurementsScreen() {
         }
       />
 
-      {/* Member Selector Bar */}
-      <Card className="flex flex-wrap items-center justify-between gap-4 p-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <label htmlFor="member-select" className="text-sm font-semibold text-ink">
-            Member:
-          </label>
-          {loadingMembers ? (
-            <span className="text-xs text-neutral-500">Loading members…</span>
-          ) : members.length === 0 ? (
-            <span className="text-xs text-neutral-500">
-              {isTrainer ? "No assigned members found." : "No active members found."}
-            </span>
-          ) : (
-            <Select
-              id="member-select"
-              aria-label="Select member"
-              className="w-64"
-              value={selectedMemberId}
-              onChange={(e) => setSelectedMemberId(e.target.value)}
-              options={members}
-            />
-          )}
-        </div>
-
-        {selectedMemberId && (
-          <div className="flex items-center gap-2">
-            <ButtonLink href={`/members/${selectedMemberId}`} variant="ghost" size="sm">
-              View Profile &rarr;
-            </ButtonLink>
+      {/* Member Selector Bar (only shown to trainers, managers and admins) */}
+      {!isMember && (
+        <Card className="flex flex-wrap items-center justify-between gap-4 p-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <label htmlFor="member-select" className="text-sm font-semibold text-ink">
+              Member:
+            </label>
+            {loadingMembers ? (
+              <span className="text-xs text-neutral-500">Loading members…</span>
+            ) : members.length === 0 ? (
+              <span className="text-xs text-neutral-500">
+                {isTrainer ? "No assigned members found." : "No active members found."}
+              </span>
+            ) : (
+              <Select
+                id="member-select"
+                aria-label="Select member"
+                className="w-64"
+                value={selectedMemberId}
+                onChange={(e) => setSelectedMemberId(e.target.value)}
+                options={members}
+              />
+            )}
           </div>
-        )}
-      </Card>
+
+          {selectedMemberId && (
+            <div className="flex items-center gap-2">
+              <ButtonLink href={`/members/${selectedMemberId}`} variant="ghost" size="sm">
+                View Profile &rarr;
+              </ButtonLink>
+            </div>
+          )}
+        </Card>
+      )}
 
       {error && <ErrorState description={error} onRetry={() => void loadData()} />}
 
