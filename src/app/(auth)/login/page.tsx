@@ -11,8 +11,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/components/ui/toast";
 import { useAuth } from "@/components/auth/auth-provider";
 import { NotConfiguredNotice, PasswordInput } from "@/components/auth/password-input";
+import { NativePortalLoginLanding } from "@/components/auth/native-portal-login";
 import { useQueryParam } from "@/hooks/use-query-param";
 import { loginSchema } from "@/lib/validation/auth-schemas";
+import { getNativeGateCapabilities } from "@/lib/attendance/native-gate-bridge";
+import { shouldShowNativePortalLanding } from "@/lib/auth/native-login";
 
 type LoginValues = z.infer<typeof loginSchema>;
 
@@ -27,6 +30,15 @@ export default function LoginPage() {
   const [formError, setFormError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
   const [remember, setRemember] = React.useState(false);
+  const [isNativeApp, setIsNativeApp] = React.useState(false);
+
+  React.useEffect(() => {
+    setIsNativeApp(shouldShowNativePortalLanding(getNativeGateCapabilities()));
+  }, []);
+
+  if (isNativeApp) {
+    return <NativePortalLoginLanding />;
+  }
 
   const setField = (field: keyof typeof values, value: string) => {
     setValues((prev) => ({ ...prev, [field]: value }));
