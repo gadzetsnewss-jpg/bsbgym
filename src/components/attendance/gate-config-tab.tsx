@@ -13,12 +13,18 @@ import {
   CheckCircle2,
   XCircle,
   Clock,
+  AlertTriangle,
+  Loader2,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import { useOrganization } from "@/components/auth/org-provider";
+import {
+  captureHighAccuracyLocation,
+  GATE_GPS_ACCURACY_WARN_METRES,
+} from "@/lib/attendance/geolocation";
 import {
   loadBranchGateConfig,
   loadBranchGateBeacons,
@@ -47,6 +53,13 @@ export function GateConfigTab() {
   );
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
+  const [locatingGps, setLocatingGps] = React.useState(false);
+  const [gpsAccuracyM, setGpsAccuracyM] = React.useState<number | null>(null);
+  const [gpsLowAccuracy, setGpsLowAccuracy] = React.useState(false);
+  const [gpsError, setGpsError] = React.useState<{
+    title: string;
+    description: string;
+  } | null>(null);
 
   // Gate config form state
   const [autoEnabled, setAutoEnabled] = React.useState(false);
@@ -137,6 +150,9 @@ export function GateConfigTab() {
 
     setBeacons(bcnRes.data);
     setEvents(evtRes.data);
+    setGpsAccuracyM(null);
+    setGpsLowAccuracy(false);
+    setGpsError(null);
   }, [organization?.id, branchId]);
 
   React.useEffect(() => {
@@ -153,29 +169,35 @@ export function GateConfigTab() {
     );
   }
 
-  const handleUseCurrentGps = () => {
-    if (typeof navigator === "undefined" || !navigator.geolocation) {
+  const handleUseCurrentGps = async () => {
+    if (locatingGps) return;
+    setLocatingGps(true);
+    setGpsError(null);
+
+    const res = await captureHighAccuracyLocation();
+    setLocatingGps(false);
+
+    if (!res.ok) {
+      setGpsError({ title: res.title, description: res.description });
       toast({
-        title: "Geolocation Unavailable",
-        description: "Browser geolocation is not supported here. Enter coordinates manually.",
+        title: res.title,
+        description: res.description,
         variant: "error",
       });
       return;
     }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLatitude(pos.coords.latitude.toFixed(6));
-        setLongitude(pos.coords.longitude.toFixed(6));
-        toast({
-          title: "Coordinates Captured",
-          description: `Accuracy: ±${Math.round(pos.coords.accuracy)}m`,
-        });
-      },
-      (err) => {
-        toast({ title: "GPS Error", description: err.message, variant: "error" });
-      },
-      { enableHighAccuracy: true, timeout: 10000 },
-    );
+
+    setLatitude(res.latitude);
+    setLongitude(res.longitude);
+    setGpsAccuracyM(res.accuracyM);
+    setGpsLowAccuracy(res.isLowAccuracy);
+
+    toast({
+      title: res.isLowAccuracy ? "Low GPS Accuracy" : "Coordinates Captured",
+      description: res.isLowAccuracy
+        ? `Accuracy is ±${res.accuracyM}m (worse than ${GATE_GPS_ACCURACY_WARN_METRES}m). You can retry or review before saving.`
+        : `Accuracy: ±${res.accuracyM}m. Review coordinates and press Save.`,
+    });
   };
 
   const handleSaveConfig = async (e: React.FormEvent) => {
@@ -351,12 +373,17 @@ export function GateConfigTab() {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-3 items-end">
               <div>
                 <label className="block font-semibold text-neutral-700 mb-1">Latitude</label>
                 <Input
                   value={latitude}
-                  onChange={(e) => setLatitude(e.target.value)}
+                  onChange={(e) => {
+                    setLatitude(e.target.value);
+                    setGpsAccuracyM(null);
+                    setGpsLowAccuracy(false);
+                    setGpsError(null);
+                  }}
                   placeholder="28.613900"
                 />
               </div>
@@ -364,18 +391,90 @@ export function GateConfigTab() {
                 <label className="block font-semibold text-neutral-700 mb-1">Longitude</label>
                 <Input
                   value={longitude}
-                  onChange={(e) => setLongitude(e.target.value)}
+                  onChange={(e) => {
+                    setLongitude(e.target.value);
+                    setGpsAccuracyM(null);
+                    setGpsLowAccuracy(false);
+                    setGpsError(null);
+                  }}
                   placeholder="77.209000"
                 />
               </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-10 whitespace-nowrap"
+                disabled={locatingGps}
+                onClick={handleUseCurrentGps}
+              >
+                {locatingGps ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                    Getting Location…
+                  </>
+                ) : (
+                  <>
+                    <MapPin className="w-3.5 h-3.5 mr-1.5" />
+                    Get Current Location
+                  </>
+                )}
+              </Button>
             </div>
 
-            <div className="flex items-center justify-between">
-              <Button type="button" variant="outline" size="sm" onClick={handleUseCurrentGps}>
-                <MapPin className="w-3.5 h-3.5 mr-1" />
-                Use Current GPS Location
-              </Button>
-              {latitude && longitude && (
+            {gpsAccuracyM !== null && !gpsLowAccuracy && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-teal-200 bg-teal-50/70 px-3 py-2 text-xs text-teal-800">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-teal-600" />
+                  GPS accuracy: ±{gpsAccuracyM} m. Review coordinates and press Save to apply.
+                </span>
+              </div>
+            )}
+
+            {gpsAccuracyM !== null && gpsLowAccuracy && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                  Low GPS accuracy: ±{gpsAccuracyM} m (worse than {GATE_GPS_ACCURACY_WARN_METRES} m).
+                  Retry near the entrance or enter coordinates manually.
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs border-amber-300 bg-white hover:bg-amber-100"
+                  disabled={locatingGps}
+                  onClick={handleUseCurrentGps}
+                >
+                  Retry
+                </Button>
+              </div>
+            )}
+
+            {gpsError && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                <span className="flex items-start gap-1.5">
+                  <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-600" />
+                  <span>
+                    <strong className="font-semibold">{gpsError.title}:</strong>{" "}
+                    {gpsError.description}
+                  </span>
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs border-red-200 bg-white hover:bg-red-100"
+                  disabled={locatingGps}
+                  onClick={handleUseCurrentGps}
+                >
+                  Retry
+                </Button>
+              </div>
+            )}
+
+            {latitude && longitude && (
+              <div className="flex items-center justify-end">
                 <a
                   href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(latitude)}&mlon=${encodeURIComponent(longitude)}#map=18/${encodeURIComponent(latitude)}/${encodeURIComponent(longitude)}`}
                   target="_blank"
@@ -384,8 +483,8 @@ export function GateConfigTab() {
                 >
                   Verify on Map →
                 </a>
-              )}
-            </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
