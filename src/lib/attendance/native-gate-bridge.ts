@@ -15,6 +15,7 @@ export interface NativePermissionStatus {
   location: "granted" | "denied" | "prompt" | "unavailable";
   backgroundLocation: "granted" | "denied" | "prompt" | "unavailable";
   bluetooth: "granted" | "denied" | "prompt" | "unavailable";
+  notifications?: "granted" | "denied" | "prompt" | "unavailable";
 }
 
 const CONSENT_STORAGE_KEY = "bsb_gate_auto_consent_v1";
@@ -26,15 +27,17 @@ interface CapacitorGlobal {
     GateAttendancePlugin?: {
       checkPermissions?: () => Promise<NativePermissionStatus>;
       requestPermissions?: () => Promise<NativePermissionStatus>;
+      openAppSettings?: () => Promise<void>;
       configureMonitoring?: (payload: {
         serverUrl: string;
         accessToken: string;
+        userId: string;
         organizationId: string;
         branchId: string;
         actorRole: "member" | "trainer";
         gate: BranchGateConfig;
         beacons: BranchGateBeacon[];
-      }) => Promise<{ active: boolean }>;
+      }) => Promise<{ active: boolean; reason?: string }>;
       stopMonitoring?: () => Promise<void>;
       flushOfflineQueue?: () => Promise<{ flushed: number }>;
     };
@@ -114,13 +117,35 @@ export async function requestNativeGatePermissions(): Promise<NativePermissionSt
   };
 }
 
+export async function openNativeGateSettings(): Promise<void> {
+  const cap = getCapacitor();
+  const plugin = cap?.Plugins?.GateAttendancePlugin;
+  if (plugin?.openAppSettings) {
+    await plugin.openAppSettings();
+  }
+}
+
+export function getAndroidApkDownloadUrl(): string | null {
+  const raw = process.env.NEXT_PUBLIC_ANDROID_APK_URL?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function syncGateMonitoringConfig(payload: {
   organizationId: string;
   branchId: string;
   actorRole: "member" | "trainer";
   gate: BranchGateConfig;
   beacons: BranchGateBeacon[];
-}): Promise<{ active: boolean }> {
+}): Promise<{ active: boolean; reason?: string }> {
   const cap = getCapacitor();
   const plugin = cap?.Plugins?.GateAttendancePlugin;
   if (!getGateAutoConsent()) {
@@ -131,11 +156,13 @@ export async function syncGateMonitoringConfig(payload: {
     const supabase = getSupabaseBrowserClient();
     const sessionRes = supabase ? await supabase.auth.getSession() : null;
     const accessToken = sessionRes?.data?.session?.access_token ?? "";
+    const userId = sessionRes?.data?.session?.user?.id ?? "";
     const serverUrl = typeof window !== "undefined" ? window.location.origin : "";
     return plugin.configureMonitoring({
       ...payload,
       serverUrl,
       accessToken,
+      userId,
     });
   }
   return { active: false };

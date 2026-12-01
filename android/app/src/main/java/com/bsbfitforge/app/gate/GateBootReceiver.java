@@ -20,9 +20,13 @@ public class GateBootReceiver extends BroadcastReceiver {
         GateAttendancePlugin.registerGeofenceFromConfig(context, cfg);
 
         if (GateOfflineQueue.loadQueue(context).length() > 0) {
-            Intent flushIntent = new Intent(context, GateMonitoringService.class);
-            flushIntent.setAction(GateMonitoringService.ACTION_FLUSH_QUEUE);
-            ContextCompat.startForegroundService(context, flushIntent);
+            try {
+                Intent flushIntent = new Intent(context, GateMonitoringService.class);
+                flushIntent.setAction(GateMonitoringService.ACTION_FLUSH_QUEUE);
+                ContextCompat.startForegroundService(context, flushIntent);
+            } catch (Exception ignored) {
+                // Android 12+ may restrict foreground service start on boot without full background permissions
+            }
         }
     }
 }

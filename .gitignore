@@ -35,3 +35,11 @@ next-env.d.ts
 
 # legacy backups
 .legacy_vite_backup/
+
+# android signing & build outputs
+*.keystore
+*.jks
+*.p12
+keystore.properties
+android/app/release/
+android/app/build/

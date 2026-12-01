@@ -290,7 +290,11 @@ export function TrainerPortalAttendance() {
       )}
 
       {/* Automatic Gate Attendance Status & Consent */}
-      <GateConsentAndStatusCard role="trainer" />
+      <GateConsentAndStatusCard
+        role="trainer"
+        organizationId={organization?.id}
+        branchId={currentBranch?.id ?? branches[0]?.id ?? null}
+      />
 
       {/* Stats Summary */}
       <div className="grid grid-cols-2 gap-3">

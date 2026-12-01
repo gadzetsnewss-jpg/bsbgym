@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { QrCode } from "lucide-react";
+import { QrCode, Smartphone, Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FormField } from "@/components/ui/form-field";
 import { Input } from "@/components/ui/input";
@@ -13,6 +13,10 @@ import { NotConfiguredNotice, PasswordInput } from "@/components/auth/password-i
 import { useQueryParam } from "@/hooks/use-query-param";
 import { portalLoginSchema, type PortalRole } from "@/lib/validation/auth-schemas";
 import { PORTAL_HOME } from "@/lib/auth/portals";
+import {
+  getAndroidApkDownloadUrl,
+  getNativeGateCapabilities,
+} from "@/lib/attendance/native-gate-bridge";
 
 const COPY: Record<
   PortalRole,
@@ -65,6 +69,12 @@ export function PortalLoginForm({ portal }: { portal: PortalRole }) {
   );
   const [formError, setFormError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
+  const [isNativeApp, setIsNativeApp] = React.useState(false);
+  const apkDownloadUrl = React.useMemo(() => getAndroidApkDownloadUrl(), []);
+
+  React.useEffect(() => {
+    setIsNativeApp(getNativeGateCapabilities().isNativeCapacitor);
+  }, []);
 
   React.useEffect(() => {
     if (!needsGym || !gymFromQuery) return;
@@ -207,6 +217,34 @@ export function PortalLoginForm({ portal }: { portal: PortalRole }) {
         <Button type="submit" size="lg" fullWidth isLoading={submitting} disabled={disabled}>
           Sign in
         </Button>
+
+        {(portal === "member" || portal === "trainer") && !isNativeApp && (
+          <div className="mt-4 rounded-xl border border-teal-200 bg-teal-50/70 p-3.5 text-xs text-teal-950">
+            <div className="flex items-start gap-2.5">
+              <Smartphone className="mt-0.5 size-4 shrink-0 text-teal-700" />
+              <div className="space-y-1.5 flex-1">
+                <p className="font-semibold text-teal-950">Install Android App</p>
+                <p className="text-[11px] leading-relaxed text-teal-900">
+                  Background Geofence + BLE gate attendance requires the native BSB FitForge Android app. In the browser PWA, your Digital QR Pass remains available as a fallback.
+                </p>
+                {apkDownloadUrl ? (
+                  <a
+                    href={apkDownloadUrl}
+                    download
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-teal-800 transition-colors"
+                  >
+                    <Download className="size-3.5" />
+                    Install Android App (APK)
+                  </a>
+                ) : (
+                  <p className="text-[11px] font-medium text-teal-800">
+                    Ask your gym administrator for the signed Android APK download link.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {portal === "trainer" && (
           <div className="pt-2">

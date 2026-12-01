@@ -147,7 +147,11 @@ export function MemberPortalAttendance() {
       )}
 
       {/* Automatic Gate Attendance Status & Consent */}
-      <GateConsentAndStatusCard role="member" />
+      <GateConsentAndStatusCard
+        role="member"
+        organizationId={organization?.id}
+        branchId={member?.branchId}
+      />
 
       {/* KPI Stats Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
