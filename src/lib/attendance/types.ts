@@ -71,6 +71,11 @@ export interface StaffAttendanceRow {
   correctedBy?: string | null;
   correctedAt?: string | null;
   deviceMetadata?: Record<string, unknown>;
+  shiftState?: "on_duty_inside" | "temporarily_outside" | "on_break" | "official_work_outside" | "shift_ended";
+  breakMinutes?: number;
+  officialWorkOutsideMinutes?: number;
+  needsManagerReview?: boolean;
+  isPayrollFinalized?: boolean;
 }
 
 export interface AttendanceDailySummary {

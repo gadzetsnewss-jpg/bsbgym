@@ -8,6 +8,7 @@ import { useOrganization } from "@/components/auth/org-provider";
 import { loadMemberMyAttendanceStats, loadMemberAttendanceHistory, getOrCreateMemberPassToken, rotateMemberPassToken } from "@/lib/attendance/client";
 import { fetchLinkedGymMemberId, fetchGymMember, type GymMemberRow } from "@/lib/org/gym-members";
 import { MemberQrSvg } from "@/components/dashboard/role-home";
+import { GateConsentAndStatusCard } from "./gate-consent-status-card";
 import type { MemberAttendanceRow, MemberAttendanceStats } from "@/lib/attendance/types";
 
 export function MemberPortalAttendance() {
@@ -144,6 +145,9 @@ export function MemberPortalAttendance() {
           </div>
         </div>
       )}
+
+      {/* Automatic Gate Attendance Status & Consent */}
+      <GateConsentAndStatusCard role="member" />
 
       {/* KPI Stats Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

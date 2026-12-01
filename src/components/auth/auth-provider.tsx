@@ -11,6 +11,7 @@
 
 import * as React from "react";
 import { isSupabaseConfigured } from "@/lib/supabase/client";
+import { purgeNativeGateOnSignOut } from "@/lib/attendance/native-gate-bridge";
 import {
   getSessionUser,
   onAuthStateChange,
@@ -121,6 +122,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { data: result.data, error: null };
       },
       signOut: async () => {
+        await purgeNativeGateOnSignOut();
         const result = await signOutCurrentUser();
         return result.error ? { error: { message: result.error.message } } : { error: null };
       },

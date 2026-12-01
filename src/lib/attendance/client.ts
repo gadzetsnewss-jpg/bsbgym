@@ -382,6 +382,11 @@ export async function loadCurrentStaffShift(
         workingHours: r.working_hours,
         notes: r.notes,
         correctionReason: null,
+        shiftState: r.shift_state ?? "on_duty_inside",
+        breakMinutes: Number(r.break_minutes ?? 0),
+        officialWorkOutsideMinutes: Number(r.official_work_outside_minutes ?? 0),
+        needsManagerReview: Boolean(r.needs_manager_review),
+        isPayrollFinalized: Boolean(r.is_payroll_finalized),
       },
       error: null,
     };
@@ -497,6 +502,11 @@ export async function loadStaffAttendanceHistory(
         notes: r.notes,
         correctionReason: r.correction_reason,
         correctedAt: r.corrected_at,
+        shiftState: r.shift_state ?? "on_duty_inside",
+        breakMinutes: Number(r.break_minutes ?? 0),
+        officialWorkOutsideMinutes: Number(r.official_work_outside_minutes ?? 0),
+        needsManagerReview: Boolean(r.needs_manager_review),
+        isPayrollFinalized: Boolean(r.is_payroll_finalized),
       };
     });
 

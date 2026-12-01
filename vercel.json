@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/attendance/check-long-exits",
+      "schedule": "*/10 * * * *"
+    }
+  ]
+}

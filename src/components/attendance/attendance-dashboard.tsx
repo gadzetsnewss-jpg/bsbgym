@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Users, UserCheck, Clock, RefreshCw, Calendar, Flame } from "lucide-react";
+import { Users, UserCheck, Clock, RefreshCw, Radio } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useOrganization } from "@/components/auth/org-provider";
@@ -10,12 +10,15 @@ import { MemberCheckInConsole } from "./member-check-in-console";
 import { ActiveMembersInGym } from "./active-members-in-gym";
 import { MemberAttendanceLog } from "./member-attendance-log";
 import { StaffAttendanceTab } from "./staff-attendance-tab";
+import { GateConfigTab } from "./gate-config-tab";
 import type { AttendanceDailySummary } from "@/lib/attendance/types";
 
 export function AttendanceDashboard() {
-  const { organization, branches, currentBranch } = useOrganization();
+  const { organization, branches, currentBranch, can } = useOrganization();
+  const canConfigureGate =
+    can("attendance.manage") || can("branches.manage") || can("settings.manage");
 
-  const [activeTab, setActiveTab] = React.useState<"members" | "staff">("members");
+  const [activeTab, setActiveTab] = React.useState<"members" | "staff" | "gate">("members");
   const [selectedBranchId, setSelectedBranchId] = React.useState<string>(
     currentBranch?.id ?? "all",
   );
@@ -168,6 +171,20 @@ export function AttendanceDashboard() {
             <UserCheck className="w-4 h-4" />
             Staff Attendance
           </button>
+          {canConfigureGate && (
+            <button
+              type="button"
+              onClick={() => setActiveTab("gate")}
+              className={`pb-3 text-sm font-bold border-b-2 flex items-center gap-2 transition-colors ${
+                activeTab === "gate"
+                  ? "border-teal-600 text-teal-700"
+                  : "border-transparent text-neutral-500 hover:text-ink hover:border-neutral-300"
+              }`}
+            >
+              <Radio className="w-4 h-4" />
+              Gate & Beacons
+            </button>
+          )}
         </nav>
       </div>
 
@@ -197,6 +214,9 @@ export function AttendanceDashboard() {
       {activeTab === "staff" && (
         <StaffAttendanceTab refreshTrigger={refreshTrigger} />
       )}
+
+      {/* Tab 3: Gate & BLE Beacons */}
+      {activeTab === "gate" && canConfigureGate && <GateConfigTab />}
     </div>
   );
 }
