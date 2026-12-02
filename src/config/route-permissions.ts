@@ -57,6 +57,8 @@ export const ROUTE_PERMISSIONS: RoutePermissionRule[] = [
   { path: "/memberships/freeze-extend/add", permission: "memberships.freeze" },
   { path: "/memberships", permission: "memberships.view" },
   { path: "/attendance/add", permission: "attendance.create" },
+  { path: "/attendance/qr-display", permission: "attendance.create" },
+  { path: "/attendance/member-qr-scanner", permission: "attendance.create" },
   { path: "/attendance", permission: "attendance.view" },
   { path: "/trainers/assignments/add", permission: "trainers.assign" },
   { path: "/trainers/pt-sessions/add", permission: "trainers.assign" },

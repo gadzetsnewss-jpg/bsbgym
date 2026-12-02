@@ -1,7 +1,8 @@
 "use client";
 
 import * as React from "react";
-import { Users, UserCheck, Clock, RefreshCw, Radio } from "lucide-react";
+import Link from "next/link";
+import { Users, UserCheck, Clock, RefreshCw, Radio, QrCode, ScanLine } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useOrganization } from "@/components/auth/org-provider";
@@ -17,6 +18,7 @@ export function AttendanceDashboard() {
   const { organization, branches, currentBranch, can } = useOrganization();
   const canConfigureGate =
     can("attendance.manage") || can("branches.manage") || can("settings.manage");
+  const canOperateQr = can("attendance.create") || can("attendance.manage");
 
   const [activeTab, setActiveTab] = React.useState<"members" | "staff" | "gate">("members");
   const [selectedBranchId, setSelectedBranchId] = React.useState<string>(
@@ -58,7 +60,25 @@ export function AttendanceDashboard() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {canOperateQr && (
+            <>
+              <Link
+                href="/attendance/qr-display"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                QR Display
+              </Link>
+              <Link
+                href="/attendance/member-qr-scanner"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800"
+              >
+                <ScanLine className="w-3.5 h-3.5" />
+                Member QR Scanner
+              </Link>
+            </>
+          )}
           <select
             value={selectedBranchId}
             onChange={(e) => setSelectedBranchId(e.target.value)}

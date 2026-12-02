@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Calendar, Flame, CheckCircle, Clock, QrCode, TrendingUp, RefreshCw, ShieldCheck, Info } from "lucide-react";
+import { Calendar, Flame, CheckCircle, Clock, QrCode, TrendingUp, RefreshCw, ShieldCheck, Info, Camera, X } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useOrganization } from "@/components/auth/org-provider";
@@ -9,6 +9,12 @@ import { loadMemberMyAttendanceStats, loadMemberAttendanceHistory, getOrCreateMe
 import { fetchLinkedGymMemberId, fetchGymMember, type GymMemberRow } from "@/lib/org/gym-members";
 import { MemberQrSvg } from "@/components/dashboard/role-home";
 import { GateConsentAndStatusCard } from "./gate-consent-status-card";
+import { QrCameraScanner } from "./qr-camera-scanner";
+import {
+  extractQrToken,
+  submitMemberSelfQrCheckIn,
+  type MemberSelfQrCheckInResult,
+} from "@/lib/attendance/qr-client";
 import type { MemberAttendanceRow, MemberAttendanceStats } from "@/lib/attendance/types";
 
 export function MemberPortalAttendance() {
@@ -20,6 +26,10 @@ export function MemberPortalAttendance() {
   const [passToken, setPassToken] = React.useState<string | null>(null);
   const [rotatingToken, setRotatingToken] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
+  const [scannerOpen, setScannerOpen] = React.useState(false);
+  const [checkingInQr, setCheckingInQr] = React.useState(false);
+  const [qrSuccess, setQrSuccess] = React.useState<MemberSelfQrCheckInResult | null>(null);
+  const [qrError, setQrError] = React.useState<string | null>(null);
 
   const fetchData = React.useCallback(async () => {
     if (!organization?.id) return;
@@ -51,6 +61,32 @@ export function MemberPortalAttendance() {
       setPassToken(res.data.token);
     }
   };
+
+  const handleGymQrScan = React.useCallback(
+    async (rawValue: string) => {
+      if (checkingInQr) return;
+      const token = extractQrToken(rawValue);
+      if (!token) return;
+
+      setCheckingInQr(true);
+      setQrError(null);
+
+      const res = await submitMemberSelfQrCheckIn({ token });
+      setCheckingInQr(false);
+
+      if (res.error || !res.data) {
+        setQrSuccess(null);
+        setQrError(res.error?.error ?? "Unable to complete QR check-in.");
+        return;
+      }
+
+      setQrSuccess(res.data);
+      setQrError(null);
+      setScannerOpen(false);
+      await fetchData();
+    },
+    [checkingInQr, fetchData],
+  );
 
   React.useEffect(() => {
     void fetchData();
@@ -145,6 +181,78 @@ export function MemberPortalAttendance() {
           </div>
         </div>
       )}
+
+      {/* Smart Gym QR Self Check-in */}
+      <Card className="border-teal-200 bg-white shadow-sm">
+        <CardContent className="p-4 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-ink flex items-center gap-2">
+                <QrCode className="w-4 h-4 text-teal-600" />
+                Smart Gym QR Self Check-In
+              </h2>
+              <p className="text-xs text-neutral-500 mt-0.5">
+                Scan the live 30-second QR code displayed at your branch reception desk to check in instantly.
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                setScannerOpen((prev) => !prev);
+                setQrError(null);
+              }}
+              className="gap-1.5 self-start sm:self-auto"
+            >
+              {scannerOpen ? (
+                <>
+                  <X className="w-4 h-4" />
+                  Close Scanner
+                </>
+              ) : (
+                <>
+                  <Camera className="w-4 h-4" />
+                  Scan Gym QR — Check In
+                </>
+              )}
+            </Button>
+          </div>
+
+          {qrSuccess && (
+            <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-3.5 text-xs text-emerald-950 space-y-1">
+              <p className="font-bold text-sm text-emerald-900 flex items-center gap-1.5">
+                <CheckCircle className="w-4 h-4 text-emerald-700" />
+                Attendance marked successfully.
+              </p>
+              <p>
+                Branch: <strong>{qrSuccess.branchName}</strong> · Status:{" "}
+                <strong className="uppercase">{qrSuccess.status.replace("_", " ")}</strong>
+              </p>
+              <p className="text-[11px] text-emerald-800">
+                Check-in time: {new Date(qrSuccess.checkInAt).toLocaleTimeString()}
+              </p>
+            </div>
+          )}
+
+          {qrError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-900 font-medium">
+              {qrError}
+            </div>
+          )}
+
+          {scannerOpen && (
+            <div className="pt-2 border-t border-neutral-100">
+              <QrCameraScanner
+                onScan={handleGymQrScan}
+                paused={checkingInQr}
+                title="Scan Reception Kiosk QR"
+                hint="Point your camera at the rotating QR on the gym reception screen."
+                manualPlaceholder="Or enter qkc_ kiosk token…"
+              />
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Automatic Gate Attendance Status & Consent */}
       <GateConsentAndStatusCard
